@@ -10,7 +10,9 @@ import com.sjbtechnologies.awa.server.VideoStreamServer
 import com.sjbtechnologies.awa.stream.RawStreamServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +70,8 @@ object AwaStreamHost {
     private var engine: AwaCameraEngine? = null
     private var rawServer: RawStreamServer? = null
     private var orientationListener: OrientationEventListener? = null
+    private var recoveryJob: Job? = null
+    private var recoveryAttempts = 0
     @Volatile private var deviceOrientationDeg = 0
     @Volatile private var sensorOrientationDeg = 90
 
@@ -99,6 +103,11 @@ object AwaStreamHost {
                 context = app,
                 rawServer = rs,
                 onStateChanged = { running, w, h, encName, encProfile ->
+                    if (running) {
+                        recoveryAttempts = 0
+                        recoveryJob?.cancel()
+                        recoveryJob = null
+                    }
                     _state.value = _state.value.copy(
                         isStreaming = running,
                         width = w,
@@ -113,6 +122,9 @@ object AwaStreamHost {
                 },
                 onPreviewActive = { active ->
                     _state.value = _state.value.copy(isPreviewActive = active)
+                },
+                onFatalError = { reason ->
+                    scheduleRecovery(reason)
                 }
             )
             engine = eng
@@ -269,9 +281,31 @@ object AwaStreamHost {
         }
     }
 
+    private fun scheduleRecovery(reason: String) {
+        if (!_state.value.streamRequested) return
+        if (recoveryAttempts >= 5) {
+            Log.e("AWA", "Giving up auto-recovery after $recoveryAttempts attempts ($reason)")
+            return
+        }
+        val attempt = ++recoveryAttempts
+        val delayMs = (1500L * attempt).coerceAtMost(4500L)
+        Log.w("AWA", "Scheduling camera auto-recovery #$attempt in ${delayMs}ms ($reason)")
+        recoveryJob?.cancel()
+        recoveryJob = scope.launch {
+            delay(delayMs)
+            val s = _state.value
+            if (s.streamRequested && !s.isStreaming) {
+                Log.i("AWA", "Auto-recovering camera stream (attempt #$attempt)")
+                startStreaming()
+            }
+        }
+    }
+
     fun startStreaming() {
         val app = appContext ?: return
         val eng = engine ?: return
+        recoveryJob?.cancel()
+        recoveryJob = null
         val s = _state.value
         val rotDeg = computeEffectiveRotationDeg(s.rotationMode, s.isFront)
         _state.value = s.copy(streamRequested = true, effectiveRotationDeg = rotDeg)
@@ -295,6 +329,9 @@ object AwaStreamHost {
     }
 
     fun stopStreaming() {
+        recoveryJob?.cancel()
+        recoveryJob = null
+        recoveryAttempts = 0
         _state.value = _state.value.copy(streamRequested = false, isStreaming = false, isPreviewActive = false)
         engine?.stop()
         appContext?.let { StreamService.stop(it) }
@@ -414,6 +451,9 @@ object AwaStreamHost {
         }
 
         _state.value = s
+        if (s.streamRequested && !s.isStreaming) {
+            needsRestart = true
+        }
         if (req.rotation != null && !needsRestart) {
             pushEffectiveRotation()
         }

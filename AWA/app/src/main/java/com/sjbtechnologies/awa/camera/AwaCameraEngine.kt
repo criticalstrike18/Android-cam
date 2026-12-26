@@ -46,7 +46,8 @@ class AwaCameraEngine(
     private val rawServer: RawStreamServer,
     private val onStateChanged: (running: Boolean, width: Int, height: Int, encoderName: String, profileLabel: String) -> Unit = { _, _, _, _, _ -> },
     private val onTelemetry: (actualFps: Float, actualBitrateBps: Long) -> Unit = { _, _ -> },
-    private val onPreviewActive: (active: Boolean) -> Unit = {}
+    private val onPreviewActive: (active: Boolean) -> Unit = {},
+    private val onFatalError: (reason: String) -> Unit = {}
 ) {
     data class CameraCaps(
         val cameraId: String,
@@ -106,6 +107,9 @@ class AwaCameraEngine(
     private var statsWindowStartNs = 0L
     private var statsFrames = 0
     private var statsBytes = 0L
+    private var statsLagSumMs = 0.0
+    private var statsLagCount = 0
+    private var lastEncLogNs = 0L
 
     val isRunning: Boolean
         get() = running
@@ -427,7 +431,9 @@ class AwaCameraEngine(
             val profile: Int?,
             val level: Int?,
             val useCbr: Boolean,
-            val useLowLatency: Boolean
+            val useKeyLowLatency: Boolean,
+            val useKeyLatencyZero: Boolean,
+            val useQtiLowLatency: Boolean
         )
 
         val avcLevel = when {
@@ -446,18 +452,24 @@ class AwaCameraEngine(
 
         val attempts = if (config.isHevc) {
             listOf(
-                Attempt("HEVC Main LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true),
-                Attempt("HEVC Main CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false),
-                Attempt("HEVC Main VBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, false, true),
-                Attempt("HEVC Default", null, null, false, false)
+                Attempt("HEVC Main LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, true, true),
+                Attempt("HEVC Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, false, false),
+                Attempt("HEVC Main QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, true),
+                Attempt("HEVC Main Lat0-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, true, false),
+                Attempt("HEVC Main CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false),
+                Attempt("HEVC Main VBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, false, true, false, false),
+                Attempt("HEVC Default", null, null, false, false, false, false)
             )
         } else {
             listOf(
-                Attempt("H.264 High LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true),
-                Attempt("H.264 High CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false),
-                Attempt("H.264 High VBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null, false, true),
-                Attempt("H.264 Main LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileMain, avcLevel, true, true),
-                Attempt("H.264 Default", null, null, false, false)
+                Attempt("H.264 High LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, true, true),
+                Attempt("H.264 High LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, false, false),
+                Attempt("H.264 High QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, true),
+                Attempt("H.264 High Lat0-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, true, false),
+                Attempt("H.264 High CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false),
+                Attempt("H.264 High VBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null, false, true, false, false),
+                Attempt("H.264 Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileMain, avcLevel, true, true, false, false),
+                Attempt("H.264 Default", null, null, false, false, false, false)
             )
         }
 
@@ -487,13 +499,14 @@ class AwaCameraEngine(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
-                    if (a.useLowLatency) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            setInteger(MediaFormat.KEY_LATENCY, 0)
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                        }
+                    if (a.useKeyLatencyZero && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        setInteger(MediaFormat.KEY_LATENCY, 0)
+                    }
+                    if (a.useKeyLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    if (a.useQtiLowLatency) {
+                        setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
                     }
                     if (a.profile != null) {
                         setInteger(MediaFormat.KEY_PROFILE, a.profile)
@@ -514,7 +527,12 @@ class AwaCameraEngine(
                 return Triple(codec, surf, name to a.label)
             } catch (e: Exception) {
                 lastErr = e
-                Log.w("AWA-ENC", "Attempt '${a.label}' failed: ${e.message}")
+                val detail = if (e is MediaCodec.CodecException) {
+                    "${e.javaClass.simpleName}(code=${e.errorCode}, recoverable=${e.isRecoverable}, transient=${e.isTransient}, diag=${e.diagnosticInfo})"
+                } else {
+                    "${e.javaClass.simpleName}: ${e.message}"
+                }
+                Log.w("AWA-ENC", "Attempt '${a.label}' failed: $detail")
                 try {
                     codec.release()
                 } catch (_: Exception) {
@@ -584,6 +602,13 @@ class AwaCameraEngine(
                     if (cameraDevice === device) {
                         cameraDevice = null
                     }
+                    if (running && sessionGeneration.get() == gen) {
+                        rawServer.disconnectAllClients()
+                        rawServer.clearConfig()
+                        running = false
+                        onStateChanged(false, chosenSize.width, chosenSize.height, "", "")
+                        onFatalError("Camera ${device.id} disconnected")
+                    }
                 }
 
                 override fun onError(device: CameraDevice, error: Int) {
@@ -593,7 +618,11 @@ class AwaCameraEngine(
                         cameraDevice = null
                     }
                     if (running && sessionGeneration.get() == gen) {
+                        rawServer.disconnectAllClients()
+                        rawServer.clearConfig()
+                        running = false
                         onStateChanged(false, chosenSize.width, chosenSize.height, "", "")
+                        onFatalError("Camera ${device.id} error=$error")
                     }
                 }
             }, cameraHandler)
@@ -743,6 +772,9 @@ class AwaCameraEngine(
         statsWindowStartNs = System.nanoTime()
         statsFrames = 0
         statsBytes = 0L
+        statsLagSumMs = 0.0
+        statsLagCount = 0
+        lastEncLogNs = statsWindowStartNs
         totalEncodedFrames.set(0)
 
         drainThread = Thread({
@@ -790,14 +822,29 @@ class AwaCameraEngine(
                                     statsBytes += bytes.size
 
                                     val now = System.nanoTime()
+                                    val lagMs = (now / 1000L - info.presentationTimeUs) / 1000.0
+                                    if (lagMs in 0.0..5000.0) {
+                                        statsLagSumMs += lagMs
+                                        statsLagCount++
+                                    }
                                     val elapsedNs = now - statsWindowStartNs
                                     if (elapsedNs >= 1_000_000_000L) {
                                         val sec = elapsedNs / 1e9
                                         val fps = (statsFrames / sec).toFloat()
                                         val bps = ((statsBytes * 8.0) / sec).toLong()
+                                        if (now - lastEncLogNs >= 2_000_000_000L) {
+                                            val avgLag = if (statsLagCount > 0) statsLagSumMs / statsLagCount else -1.0
+                                            Log.i(
+                                                "AWA-ENC",
+                                                "stats ${String.format("%.1f", fps)}fps ${bps / 1000}kbps encLag=${String.format("%.1f", avgLag)}ms"
+                                            )
+                                            lastEncLogNs = now
+                                        }
                                         statsWindowStartNs = now
                                         statsFrames = 0
                                         statsBytes = 0L
+                                        statsLagSumMs = 0.0
+                                        statsLagCount = 0
                                         onTelemetry(fps, bps)
                                     }
                                 }

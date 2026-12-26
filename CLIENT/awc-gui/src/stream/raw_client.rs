@@ -202,7 +202,7 @@ impl RawStreamSession {
 
         let _ = reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(25)));
+            .set_read_timeout(Some(Duration::from_millis(50)));
 
         Ok(Self {
             reader,
@@ -224,32 +224,45 @@ impl RawStreamSession {
         self.reader.buffer().len()
     }
 
+    /// Timeout-safe exact read: preserves already-read bytes if a read timeout
+    /// fires mid-chunk so framing can never desynchronize.
+    fn read_exact_timeout_safe(&mut self, buf: &mut [u8], allow_idle_timeout: bool) -> Result<bool, String> {
+        let mut pos = 0;
+        let mut retries = 0u32;
+        while pos < buf.len() {
+            match self.reader.read(&mut buf[pos..]) {
+                Ok(0) => return Err("Raw stream EOF".to_string()),
+                Ok(n) => {
+                    pos += n;
+                    retries = 0;
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    if pos == 0 && allow_idle_timeout {
+                        return Ok(false);
+                    }
+                    retries += 1;
+                    if retries >= 20 {
+                        return Err("Raw stream read timed out mid-frame".to_string());
+                    }
+                }
+                Err(e) => return Err(format!("Raw stream read failed: {e}")),
+            }
+        }
+        Ok(true)
+    }
+
     pub fn read_next_frame(&mut self) -> Result<Option<RawFrame>, String> {
         let mut hdr = [0u8; 16];
-        match self.reader.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("Raw frame header read failed: {e}")),
+        if !self.read_exact_timeout_safe(&mut hdr, true)? {
+            return Ok(None);
         }
 
         let fh = parse_frame_header(&hdr)?;
         let mut data = vec![0u8; fh.size];
-        // Once the header arrived, allow slightly longer timeout to finish the payload cleanly.
-        let _ = self
-            .reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(500)));
-        let res = self.reader.read_exact(&mut data);
-        let _ = self
-            .reader
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(25)));
-        res.map_err(|e| format!("Raw frame payload read failed: {e}"))?;
+        self.read_exact_timeout_safe(&mut data, false)?;
 
         self.rotation_deg = fh.rotation_deg;
         self.last_pts_us = fh.pts_us;
