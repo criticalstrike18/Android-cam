@@ -15,8 +15,8 @@ android {
         applicationId = "com.sjbtechnologies.awa"
         minSdk = 24
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.4"
+        versionCode = 5
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -56,9 +56,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json")
     implementation("io.ktor:ktor-server-cors:3.5.1")
     implementation("io.ktor:ktor-server-websockets:3.5.1")
-
-    implementation("com.github.pedroSG94.RootEncoder:library:2.7.5")
-    implementation("com.github.pedroSG94:RTSP-Server:1.4.1")
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

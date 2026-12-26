@@ -1,5 +1,6 @@
 pub mod mf;
 pub mod pipeline;
+pub mod raw_client;
 pub mod rtsp;
 pub mod rtsp_client;
 
@@ -9,13 +10,119 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::config::{CAM_HEIGHT, CAM_WIDTH, RTSP_PORT};
+use crate::core::config::{CAM_HEIGHT, CAM_WIDTH, RAW_PORT, RTSP_PORT};
 use crate::core::state::{PreviewFrame, SharedAppState, StreamStage};
 use crate::platform::virtual_cam::VirtualCamera;
 use crate::stream::mf::MfRtspDecoder;
-use crate::stream::rtsp::{is_keyframe_or_parameter, DecodeResult, InProcessRtspDecoder};
-use crate::stream::rtsp::{DecoderHealth};
-use crate::stream::rtsp_client::{RtpStats, RtspSession};
+use crate::stream::pipeline::{rotate_nv12, rotate_rgba, rotated_dims};
+use crate::stream::raw_client::{split_annexb_nalus, RawStreamSession};
+use crate::stream::rtsp::{is_keyframe_or_parameter, DecodeResult, DecoderHealth, InProcessRtspDecoder};
+use crate::stream::rtsp_client::{RtpStats, RtspCodec, RtspSession};
+
+/// Unified incoming video session: prefers the low-latency `awa-raw-v1` TCP stream
+/// (port 8555) and falls back to legacy RTSP (port 8554) for older AWA builds.
+enum ActiveSession {
+    Raw(RawStreamSession),
+    Rtsp(RtspSession),
+}
+
+enum IncomingChunk {
+    Config(Vec<Vec<u8>>),
+    Nalu(Vec<u8>),
+}
+
+impl ActiveSession {
+    fn connect(ip: &str) -> Result<Self, String> {
+        match RawStreamSession::connect(ip, RAW_PORT, Duration::from_millis(600)) {
+            Ok(raw) => {
+                println!(
+                    "[StreamWorker] Connected via raw awa-raw-v1 TCP ({}:{} {}x{} {:?} rot={}°)",
+                    ip, RAW_PORT, raw.width, raw.height, raw.codec, raw.rotation_deg
+                );
+                return Ok(Self::Raw(raw));
+            }
+            Err(raw_err) => {
+                println!(
+                    "[StreamWorker] Raw TCP unavailable on {}:{} ({raw_err}); trying RTSP :{RTSP_PORT}",
+                    ip, RAW_PORT
+                );
+            }
+        }
+        RtspSession::connect(ip, RTSP_PORT).map(Self::Rtsp)
+    }
+
+    fn codec(&self) -> RtspCodec {
+        match self {
+            Self::Raw(r) => r.codec,
+            Self::Rtsp(r) => r.codec,
+        }
+    }
+
+    fn sps_pps(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Raw(r) => &r.sps_pps,
+            Self::Rtsp(r) => &r.sps_pps,
+        }
+    }
+
+    fn rotation_deg(&self) -> u16 {
+        match self {
+            Self::Raw(r) => r.rotation_deg,
+            Self::Rtsp(_) => 0, // Legacy RTSP rotates on Android OpenGlView
+        }
+    }
+
+    fn stats(&self) -> RtpStats {
+        match self {
+            Self::Raw(_) => RtpStats::default(),
+            Self::Rtsp(r) => r.stats,
+        }
+    }
+
+    fn has_backlog(&self) -> bool {
+        match self {
+            Self::Raw(r) => r.has_backlog(),
+            Self::Rtsp(r) => r.has_backlog(),
+        }
+    }
+
+    fn reader_buffer_len(&self) -> usize {
+        match self {
+            Self::Raw(r) => r.reader_buffer_len(),
+            Self::Rtsp(r) => r.reader_buffer_len(),
+        }
+    }
+
+    fn read_next_chunk(&mut self) -> Result<Option<IncomingChunk>, String> {
+        match self {
+            Self::Raw(raw) => match raw.read_next_frame()? {
+                Some(frame) => {
+                    if frame.is_config() {
+                        Ok(Some(IncomingChunk::Config(split_annexb_nalus(&frame.data))))
+                    } else {
+                        Ok(Some(IncomingChunk::Nalu(frame.data)))
+                    }
+                }
+                None => Ok(None),
+            },
+            Self::Rtsp(rtsp) => Ok(rtsp.read_next_nalu()?.map(IncomingChunk::Nalu)),
+        }
+    }
+
+    fn is_key_or_param(&self, nalu: &[u8]) -> bool {
+        let codec = self.codec();
+        if is_keyframe_or_parameter(nalu, codec) {
+            return true;
+        }
+        // Raw frames may contain multiple concatenated Annex-B NALUs (e.g. SPS+PPS+IDR).
+        if matches!(self, Self::Raw(_)) {
+            return split_annexb_nalus(nalu)
+                .iter()
+                .any(|part| is_keyframe_or_parameter(part, codec));
+        }
+        false
+    }
+}
 
 /// Decoder with Media Foundation hardware fast-path and software fallback.
 ///
@@ -52,6 +159,13 @@ impl ActiveDecoder {
 
     /// Decoder failure counters, for logging and health display. The MF decoder
     /// has no comparable counters, so it reports none.
+    fn set_parameter_sets(&mut self, sps_pps: &[Vec<u8>]) {
+        match self {
+            Self::Hw(mf) => mf.prime(sps_pps),
+            Self::Sw(sw) => sw.set_parameter_sets(sps_pps),
+        }
+    }
+
     fn health(&self) -> DecoderHealth {
         match self {
             Self::Hw(_) => DecoderHealth::default(),
@@ -112,7 +226,7 @@ struct RacerTarget {
 
 enum RacerOutcome {
     Ready {
-        session: RtspSession,
+        session: ActiveSession,
         /// The keyframe the racer stopped at. Travels with the session so the
         /// serving thread publishes it immediately — no second keyframe wait.
         keyframe: Vec<u8>,
@@ -164,7 +278,7 @@ fn race_session(ip: &str, generation: u64) -> RacerOutcome {
         ip: ip.to_string(),
     };
     let t0 = Instant::now();
-    let mut session = match RtspSession::connect(ip, RTSP_PORT) {
+    let mut session = match ActiveSession::connect(ip) {
         Ok(s) => s,
         Err(e) => return fail(format!("dial: {e}")),
     };
@@ -172,9 +286,12 @@ fn race_session(ip: &str, generation: u64) -> RacerOutcome {
         if t0.elapsed() >= RACER_BUDGET {
             return fail(format!("keyframe wait exceeded {:?} budget", RACER_BUDGET));
         }
-        match session.read_next_nalu() {
-            Ok(Some(nalu)) => {
-                if is_keyframe_or_parameter(&nalu, session.codec) {
+        match session.read_next_chunk() {
+            Ok(Some(IncomingChunk::Config(_))) => {
+                // Config stored inside ActiveSession; keep waiting for first keyframe.
+            }
+            Ok(Some(IncomingChunk::Nalu(nalu))) => {
+                if session.is_key_or_param(&nalu) {
                     println!(
                         "[StreamWorker] racer locked keyframe on {} after {:.1}s",
                         ip,
@@ -212,6 +329,8 @@ pub fn stream_worker(
     // Hoisted out of the reconnect loop so allocations are reused across sessions
     // and the final frame remains available after the loop exits.
     let mut nv12_buf = Vec::new();
+    let mut nv12_rot_buf = Vec::new();
+    let mut rgba_rot_buf = Vec::new();
     let mut vcam_errors: u64 = 0;
     // Race state lives across sessions: a racer started while session A served
     // is still adoptable after A breaks, instead of being discarded for a dial.
@@ -237,7 +356,7 @@ pub fn stream_worker(
 
         // Adopt a racer that already locked the requested endpoint (the serving
         // session died mid-race): skip the fresh dial entirely.
-        let mut adopted: Option<(RtspSession, Vec<u8>)> = None;
+        let mut adopted: Option<(ActiveSession, Vec<u8>)> = None;
         if let Some(r) = racer.take() {
             if r.target.ip == phone_ip && r.target.generation == generation {
                 match r.rx.recv_timeout(RACER_BUDGET) {
@@ -270,11 +389,11 @@ pub fn stream_worker(
             set_stream_stage(&state, StreamStage::WaitingKeyframe);
         } else {
             set_stream_stage(&state, if ever_live { StreamStage::Reconnecting } else { StreamStage::Connecting });
-            println!("[StreamWorker] Connecting to native in-process RTSP session at {}:{}...", phone_ip, RTSP_PORT);
-            session = match RtspSession::connect(&phone_ip, RTSP_PORT) {
+            println!("[StreamWorker] Connecting to video stream at {}...", phone_ip);
+            session = match ActiveSession::connect(&phone_ip) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("[StreamWorker] RTSP connection failed: {}", e);
+                    eprintln!("[StreamWorker] Connection failed: {}", e);
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
@@ -282,9 +401,9 @@ pub fn stream_worker(
             set_stream_stage(&state, StreamStage::WaitingKeyframe);
         }
 
-        println!("[StreamWorker] RTSP stream active. Initializing decoder for codec: {:?}...", session.codec);
+        println!("[StreamWorker] Stream active. Initializing decoder for codec: {:?}...", session.codec());
 
-        let mut decoder = ActiveDecoder::create(session.codec, &session.sps_pps);
+        let mut decoder = ActiveDecoder::create(session.codec(), session.sps_pps());
 
         let mut serving_ip = phone_ip.clone();
         let mut live_announced = false;
@@ -342,7 +461,7 @@ pub fn stream_worker(
                             if g == want_gen && new_ip == want_ip {
                                 let gap_ms = last_published.elapsed().as_millis() as u64;
                                 session = new_session;
-                                decoder = ActiveDecoder::create(session.codec, &session.sps_pps);
+                                decoder = ActiveDecoder::create(session.codec(), session.sps_pps());
                                 cutover_nalu = Some(keyframe);
                                 waiting_for_keyframe = false;
                                 serving_ip = new_ip.clone();
@@ -354,7 +473,7 @@ pub fn stream_worker(
                                     s.last_cutover_gap_ms = gap_ms;
                                 }
                                 println!("[StreamWorker] cutover to {} complete: gap {}ms, codec {:?}, vcam stays {}x{}",
-                                    new_ip, gap_ms, session.codec, vcam.width, vcam.height);
+                                    new_ip, gap_ms, session.codec(), vcam.width, vcam.height);
                             }
                             // Else superseded mid-race: drop.
                         }
@@ -376,7 +495,7 @@ pub fn stream_worker(
             // HEVC path swallowed every failure, so a dead stream looked identical
             // to a healthy one; these counters make the difference visible.
             {
-                let (rtp, dec) = (session.stats, decoder.health());
+                let (rtp, dec) = (session.stats(), decoder.health());
                 let changed = rtp != reported.0 || dec != reported.1;
                 let stale = last_health_report.elapsed() >= Duration::from_secs(10);
                 if changed || stale {
@@ -408,16 +527,20 @@ pub fn stream_worker(
             // A cutover keyframe injected by the racer flows through the exact same
             // decode/publish path as a wire-read NALU: no second keyframe wait, no
             // special cases downstream.
-            let nalu_read: Result<Option<Vec<u8>>, String> = if cutover_nalu.is_some() {
-                Ok(cutover_nalu.take())
+            let chunk_read: Result<Option<IncomingChunk>, String> = if cutover_nalu.is_some() {
+                Ok(cutover_nalu.take().map(IncomingChunk::Nalu))
             } else {
-                session.read_next_nalu()
+                session.read_next_chunk()
             };
-            match nalu_read {
-                Ok(Some(nalu)) => {
+            match chunk_read {
+                Ok(Some(IncomingChunk::Config(sets))) => {
+                    last_frame_received = Instant::now();
+                    decoder.set_parameter_sets(&sets);
+                }
+                Ok(Some(IncomingChunk::Nalu(nalu))) => {
                     last_frame_received = Instant::now();
                     let is_backlog = session.has_backlog();
-                    let is_key = is_keyframe_or_parameter(&nalu, session.codec);
+                    let is_key = session.is_key_or_param(&nalu);
 
                     // Drop initial stale backlog packets until first clean keyframe at live edge
                     if waiting_for_keyframe {
@@ -435,48 +558,73 @@ pub fn stream_worker(
                         continue;
                     }
 
-                    // Decode directly to VirtualCamera dimensions without allocating full 4K intermediate NV12
+                    let rot_deg = session.rotation_deg();
+                    let (dec_target_w, dec_target_h) = rotated_dims(vcam.width, vcam.height, rot_deg);
+
+                    // Decode directly to pre-rotation VirtualCamera dimensions without allocating full 4K intermediate NV12
                     match decoder.decode_into_target(
                         &nalu,
-                        vcam.width,
-                        vcam.height,
+                        dec_target_w,
+                        dec_target_h,
                         &mut nv12_buf,
                         &mut rgba_buf,
                         is_backlog,
                     ) {
                         Ok(Some(res)) => {
-                            // The virtual camera publishes at the stream's native
-                            // resolution. When the source changes (first frames,
-                            // or a mid-stream resolution switch), rebuild it so OBS
-                            // receives full-resolution frames. At equal dimensions
-                            // the scaler takes its memcpy fast path, so native
-                            // output is cheaper than a fixed downscale.
-                            if res.src_w != vcam.width || res.src_h != vcam.height {
-                                vcam.recreate(res.src_w, res.src_h, 30.0);
+                            let (out_w, out_h) = rotated_dims(res.src_w, res.src_h, rot_deg);
+                            // The virtual camera publishes at the stream's native (rotated)
+                            // resolution. When the source or rotation changes, rebuild it so
+                            // consumers receive upright full-resolution frames.
+                            if out_w != vcam.width || out_h != vcam.height {
+                                vcam.recreate(out_w, out_h, 30.0);
                                 if let Ok(mut s) = state.lock() {
                                     s.virtual_cam_active = vcam.is_active();
                                 }
-                                // Skip this transitional frame; buffers are still
-                                // sized for the old dimensions and self-correct on
-                                // the next decode.
+                                // Skip this transitional frame; buffers self-correct on next decode.
                                 continue;
                             }
+                            // Apply zero-phone-cost metadata rotation (moved to HLSL GPU shader in Phase 2).
+                            let nv12_out: &[u8] = if rot_deg == 0 {
+                                &nv12_buf
+                            } else {
+                                rotate_nv12(
+                                    &nv12_buf,
+                                    dec_target_w as usize,
+                                    dec_target_h as usize,
+                                    rot_deg,
+                                    &mut nv12_rot_buf,
+                                );
+                                &nv12_rot_buf
+                            };
                             // Desktop preview always flows, even when the virtual camera
-                            // is unavailable (driver missing or held by another app):
-                            // preview is the user's window into the stream, vcam is an
-                            // output. A vcam error must not starve the preview channel.
+                            // is unavailable (driver missing or held by another app).
                             if !is_backlog && res.prev_w > 0 && res.prev_h > 0 {
-                                let preview = PreviewFrame {
-                                    width: res.prev_w as usize,
-                                    height: res.prev_h as usize,
-                                    rgba: rgba_buf.clone(),
+                                let preview = if rot_deg == 0 {
+                                    PreviewFrame {
+                                        width: res.prev_w as usize,
+                                        height: res.prev_h as usize,
+                                        rgba: rgba_buf.clone(),
+                                    }
+                                } else {
+                                    rotate_rgba(
+                                        &rgba_buf,
+                                        res.prev_w as usize,
+                                        res.prev_h as usize,
+                                        rot_deg,
+                                        &mut rgba_rot_buf,
+                                    );
+                                    let (pw, ph) = rotated_dims(res.prev_w, res.prev_h, rot_deg);
+                                    PreviewFrame {
+                                        width: pw as usize,
+                                        height: ph as usize,
+                                        rgba: rgba_rot_buf.clone(),
+                                    }
                                 };
                                 send_preview_best_effort(&preview_tx, preview);
                             }
                             // Publish to the virtual camera, and only count the
-                            // frame as sent when that actually succeeded. Otherwise
-                            // the FPS overlay claims success with no camera present.
-                            match vcam.send_nv12(&nv12_buf) {
+                            // frame as sent when that actually succeeded.
+                            match vcam.send_nv12(nv12_out) {
                                 Ok(()) => {
                                     let total_f = frames_counter.fetch_add(1, Ordering::Relaxed) + 1;
                                     frame_count_period += 1;
@@ -495,8 +643,8 @@ pub fn stream_worker(
                                         if let Ok(mut s) = state.lock() {
                                             s.fps = fps;
                                             s.frames_sent = total_f;
-                                            s.source_w = res.src_w;
-                                            s.source_h = res.src_h;
+                                            s.source_w = out_w;
+                                            s.source_h = out_h;
                                         }
                                     }
                                 }

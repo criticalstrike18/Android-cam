@@ -15,15 +15,13 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
- * Keeps the app process alive across background/screen-off with a return/stop notification.
+ * Keeps the process, HTTP/WS control server, raw framed TCP server, and direct
+ * Camera2 -> MediaCodec.createInputSurface() session alive across backgrounding and
+ * screen-off.
  *
- * What it does NOT do: keep the camera session alive. The GL pipeline is display-bound — when
- * the window hides, the SurfaceView surface is destroyed and the encoder starves, and holding
- * that half-dead session wedges CamX past in-app recovery (verified empirically). So the
- * activity always stops the session cleanly first; this service exists so resume is an instant
- * restart instead of a cold start, and so the user has a one-tap return and a Stop action.
- *
- * Owns no camera state itself.
+ * Unlike the old OpenGlView path, the encoder InputSurface has no display dependency,
+ * so turning the phone screen off saves display/GPU power and heat without stopping
+ * the stream.
  */
 class StreamService : Service() {
 
@@ -82,7 +80,8 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             Log.d("AWA", "StreamService: Stop requested from notification")
-            shutdownStream()
+            StreamServiceStop.requestStop()
+            AwaStreamHost.stopStreaming()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -95,13 +94,11 @@ class StreamService : Service() {
                 startForeground(NOTIF_ID, notification)
             }
             acquireWakeLock()
-            Log.d("AWA", "StreamService: foreground, camera session held")
+            Log.d("AWA", "StreamService: foreground active (true screen-off streaming enabled)")
         } catch (e: Exception) {
             Log.e("AWA", "StreamService: startForeground failed", e)
             stopSelf()
         }
-        // If the system kills us, do NOT resurrect without the activity: a stale service
-        // with no session would squat on the camera.
         return START_NOT_STICKY
     }
 
@@ -120,7 +117,7 @@ class StreamService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AWA streaming")
-            .setContentText("Camera is live with the screen off. Tap Stop to end the stream.")
+            .setContentText("Direct hardware webcam active (works with screen off).")
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentIntent(openApp)
             .setOngoing(true)
@@ -133,10 +130,11 @@ class StreamService : Service() {
     }
 
     private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AWA:stream").apply {
-                acquire(60 * 60 * 1000L /* 1h max */)
+                acquire(4 * 60 * 60 * 1000L /* 4h max */)
             }
         } catch (e: Exception) {
             Log.e("AWA", "Wake lock acquire failed", e)
@@ -152,23 +150,8 @@ class StreamService : Service() {
             wakeLock = null
         }
     }
-
-    private fun shutdownStream() {
-        // Best effort: tell the shared ViewModel state to stop. The activity-owned
-        // ViewModel is the source of truth; this only covers stop-from-notification
-        // while the activity is dead.
-        try {
-            StreamServiceStop.requestStop()
-        } catch (e: Exception) {
-            Log.e("AWA", "Stop request failed", e)
-        }
-    }
 }
 
-/**
- * Process-wide stop flag so the notification's Stop action works even when the
- * activity (and its ViewModel) is gone. The ViewModel checks and clears it.
- */
 object StreamServiceStop {
     @Volatile var stopRequested: Boolean = false
         private set

@@ -90,7 +90,8 @@ import java.net.NetworkInterface
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // True screen-off streaming is handled by StreamService + direct Camera2 -> MediaCodec
+        // InputSurface, so we do not force the screen to stay on (saves major heat and battery).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -144,14 +145,12 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun CameraScreen(camView: CameraViewModel = viewModel()) {
-    // POST_NOTIFICATIONS is needed on API 33+ for the screen-off streaming foreground
-    // service notification. Without it the service cannot promote to foreground.
-    val hasPermission by checkPermissions(
-        Manifest.permission.CAMERA,
-        Manifest.permission.POST_NOTIFICATIONS
-    )
+    // POST_NOTIFICATIONS is optional (requested alongside CAMERA for foreground notification),
+    // but only CAMERA gates streaming.
+    val hasCameraPermission by checkPermissions(Manifest.permission.CAMERA)
+    val _notif = checkPermissions(Manifest.permission.POST_NOTIFICATIONS)
 
-    if (hasPermission) {
+    if (hasCameraPermission) {
         CameraContent(camView)
     } else {
         Box(
@@ -347,7 +346,7 @@ private fun CameraContent(camView: CameraViewModel) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (isServerRunning) {
                     Box(modifier = Modifier, contentAlignment = Alignment.Center) {
-                        Text("IP : ${ipAddress}:8554", modifier = Modifier.padding(4.dp))
+                        Text("IP : ${ipAddress}:8555", modifier = Modifier.padding(4.dp))
                     }
                 }
                 Icon(

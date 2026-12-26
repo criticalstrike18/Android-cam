@@ -77,5 +77,6 @@ pub fn run_adb_forward() -> Result<String, String> {
     let serial = usb_device_serial();
     run_single_forward(&serial, 8080)?;
     run_single_forward(&serial, 8554)?;
-    Ok("ADB port forwards (8080 & 8554) active".into())
+    run_single_forward(&serial, 8555)?;
+    Ok("ADB port forwards (8080, 8554 & 8555) active".into())
 }

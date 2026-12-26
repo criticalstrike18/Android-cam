@@ -30,8 +30,9 @@ object VideoStreamServer {
         val has_zoom: Boolean,
         val zoom_max: Float,
         val zoom_min: Float,
-        val stream_protocol: String = "rtsp",
-        val server_port: Int? = null,
+        val stream_protocol: String = "raw_tcp",
+        val server_port: Int? = 8080,
+        val stream_port: Int? = 8555,
         val rtsp_port: Int? = null,
         val rotation_options: List<String> = listOf("auto", "0", "90", "180", "270"),
         val current_rotation: String = "auto",
@@ -51,12 +52,18 @@ object VideoStreamServer {
         val stream_quality: Int = 80,
         val flash: Boolean = false,
         val has_flash_unit: Boolean? = null,
-        val stream_protocol: String = "rtsp",
+        val stream_protocol: String = "raw_tcp",
+        val stream_port: Int = 8555,
         val rotation: String = "auto",
         val video_codec: String = "h264",
         val supported_resolutions: List<String> = emptyList(),
         val fps: Int = 30,
-        val screen_off_streaming: Boolean = true
+        val screen_off_streaming: Boolean = true,
+        val bitrate_kbps: Int = 0,
+        val actual_bitrate_bps: Long = 0,
+        val actual_fps: Float = 0f,
+        val encoder_name: String = "",
+        val encoder_profile: String = ""
     )
 
     @Serializable
@@ -75,6 +82,7 @@ object VideoStreamServer {
         val rotation: String? = null,
         val video_codec: String? = null,
         val fps: Int? = null,
+        val bitrate_kbps: Int? = null,
         val screen_off_streaming: Boolean? = null
     )
 
@@ -154,13 +162,11 @@ object VideoStreamServer {
                     activeWsSessions.add(this)
                     onUserConnected?.invoke()
                     try {
-                        // Immediately send full current state to newly connected client
                         settingsProvider?.invoke()?.let { currentSettings ->
                             val text = jsonSerializer.encodeToString(SettingsResponse.serializer(), currentSettings)
                             send(Frame.Text(text))
                         }
 
-                        // Listen for real-time incoming commands from client
                         for (frame in incoming) {
                             if (frame is Frame.Text) {
                                 val text = frame.readText()
@@ -190,10 +196,7 @@ object VideoStreamServer {
                         exposure_lower = 0,
                         has_zoom = false,
                         zoom_max = 1.0f,
-                        zoom_min = 1.0f,
-                        stream_protocol = "rtsp",
-                        server_port = 8080,
-                        rtsp_port = 8554
+                        zoom_min = 1.0f
                     )
                     call.respond(response)
                 }
@@ -204,21 +207,16 @@ object VideoStreamServer {
                         resolution_str = "1280x720",
                         zoom = 1.0f,
                         flash = false,
-                        exposure_index = 1,
+                        exposure_index = 0,
                         autofocus = true,
                         focus_mode = 0,
                         focus_distance = 0f,
                         has_flash_unit = false,
-                        stream_quality = 80,
-                        stream_protocol = "rtsp",
-                        rotation = "auto",
-                        video_codec = "h264",
-                        fps = 30
+                        stream_quality = 80
                     )
                     call.respond(response)
                 }
 
-                // POST Endpoint
                 post("/settings") {
                     try {
                         val request = call.receive<SettingsUpdateRequest>()
@@ -234,7 +232,6 @@ object VideoStreamServer {
                     }
                 }
 
-                // GET Endpoint
                 get("/control") {
                     val params = call.request.queryParameters
                     Log.d("AWA", "Control query: $params")
@@ -248,11 +245,12 @@ object VideoStreamServer {
                         focus_mode = params["focus_mode"]?.toIntOrNull(),
                         focus_distance = params["focus_distance"]?.toFloatOrNull(),
                         switchCamera = if (params.contains("switch_camera") || params["switchCamera"] == "true") true else null,
-                        stream_quality = params["stream_quality"]?.toIntOrNull() ?: 80,
+                        stream_quality = params["stream_quality"]?.toIntOrNull(),
                         stream_protocol = params["stream_protocol"],
                         rotation = params["rotation"],
                         video_codec = params["video_codec"],
                         fps = params["fps"]?.toIntOrNull(),
+                        bitrate_kbps = params["bitrate_kbps"]?.toIntOrNull(),
                         screen_off_streaming = params["screen_off_streaming"]?.toBooleanStrictOrNull()
                     )
 
@@ -262,16 +260,14 @@ object VideoStreamServer {
                     } else {
                         broadcastSettingsUpdate()
                         val response = settingsProvider?.invoke() ?: SettingsResponse(
-                            focus_mode = 0, focus_distance = 0f, exposure_index = 1,
-                            zoom = 1.0f, stream_quality = 80, resolution_str = "1280x720",
-                            camera = "back", stream_protocol = "rtsp", rotation = "auto",
-                            video_codec = "h264", fps = 30
+                            focus_mode = 0, focus_distance = 0f, exposure_index = 0,
+                            zoom = 1.0f, resolution_str = "1280x720", camera = "back"
                         )
                         call.respond(HttpStatusCode.OK, response)
                     }
                 }
                 staticResources("/static", "static")
-                get("/help"){
+                get("/help") {
                     call.respondRedirect("/static/help.html")
                 }
             }

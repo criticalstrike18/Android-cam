@@ -183,3 +183,142 @@ pub fn scale_nv12(
         }
     }
 }
+
+/// Returns output dimensions after clockwise rotation by `rot_deg` (0, 90, 180, 270).
+pub fn rotated_dims(w: u32, h: u32, rot_deg: u16) -> (u32, u32) {
+    match rot_deg {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    }
+}
+
+/// Rotates a packed NV12 frame clockwise by 90, 180, or 270 degrees into `dst`.
+/// For 0 degrees, copies `src` into `dst`. Phase 2 moves this to an HLSL GPU shader.
+pub fn rotate_nv12(src: &[u8], src_w: usize, src_h: usize, rot_deg: u16, dst: &mut Vec<u8>) {
+    let expected = src_w * src_h * 3 / 2;
+    if src.len() < expected {
+        return;
+    }
+    if dst.len() != expected {
+        dst.resize(expected, 0);
+    }
+    if rot_deg == 0 {
+        dst[..expected].copy_from_slice(&src[..expected]);
+        return;
+    }
+    let y_len = src_w * src_h;
+    let (sy, suv) = src.split_at(y_len);
+    let (dy, duv) = dst.split_at_mut(y_len);
+    let (dst_w, dst_h) = match rot_deg {
+        90 | 270 => (src_h, src_w),
+        _ => (src_w, src_h),
+    };
+
+    match rot_deg {
+        90 => {
+            for r in 0..src_h {
+                for c in 0..src_w {
+                    dy[c * dst_w + (src_h - 1 - r)] = sy[r * src_w + c];
+                }
+            }
+            let sh = src_h / 2;
+            let sw = src_w / 2;
+            let dw = dst_w / 2;
+            for r in 0..sh {
+                for c in 0..sw {
+                    let si = (r * sw + c) * 2;
+                    let di = (c * dw + (sh - 1 - r)) * 2;
+                    duv[di] = suv[si];
+                    duv[di + 1] = suv[si + 1];
+                }
+            }
+        }
+        180 => {
+            for r in 0..src_h {
+                let dr = dst_h - 1 - r;
+                for c in 0..src_w {
+                    dy[dr * dst_w + (dst_w - 1 - c)] = sy[r * src_w + c];
+                }
+            }
+            let sh = src_h / 2;
+            let sw = src_w / 2;
+            for r in 0..sh {
+                let dr = sh - 1 - r;
+                for c in 0..sw {
+                    let si = (r * sw + c) * 2;
+                    let di = (dr * sw + (sw - 1 - c)) * 2;
+                    duv[di] = suv[si];
+                    duv[di + 1] = suv[si + 1];
+                }
+            }
+        }
+        270 => {
+            for r in 0..src_h {
+                for c in 0..src_w {
+                    dy[(src_w - 1 - c) * dst_w + r] = sy[r * src_w + c];
+                }
+            }
+            let sh = src_h / 2;
+            let sw = src_w / 2;
+            let dw = dst_w / 2;
+            for r in 0..sh {
+                for c in 0..sw {
+                    let si = (r * sw + c) * 2;
+                    let di = ((sw - 1 - c) * dw + r) * 2;
+                    duv[di] = suv[si];
+                    duv[di + 1] = suv[si + 1];
+                }
+            }
+        }
+        _ => {
+            dst[..expected].copy_from_slice(&src[..expected]);
+        }
+    }
+}
+
+/// Rotates a packed RGBA8 preview frame clockwise by 90, 180, or 270 degrees into `dst`.
+pub fn rotate_rgba(src: &[u8], src_w: usize, src_h: usize, rot_deg: u16, dst: &mut Vec<u8>) {
+    let expected = src_w * src_h * 4;
+    if src.len() < expected || rot_deg == 0 {
+        return;
+    }
+    if dst.len() != expected {
+        dst.resize(expected, 0);
+    }
+    let dst_w = match rot_deg {
+        90 | 270 => src_h,
+        _ => src_w,
+    };
+    let src_px: &[[u8; 4]] = bytemuck_rgba_slice(&src[..expected]);
+    let dst_px: &mut [[u8; 4]] = bytemuck_rgba_slice_mut(&mut dst[..expected]);
+    match rot_deg {
+        90 => {
+            for r in 0..src_h {
+                for c in 0..src_w {
+                    dst_px[c * dst_w + (src_h - 1 - r)] = src_px[r * src_w + c];
+                }
+            }
+        }
+        180 => {
+            for i in 0..src_px.len() {
+                dst_px[src_px.len() - 1 - i] = src_px[i];
+            }
+        }
+        270 => {
+            for r in 0..src_h {
+                for c in 0..src_w {
+                    dst_px[(src_w - 1 - c) * dst_w + r] = src_px[r * src_w + c];
+                }
+            }
+        }
+        _ => dst_px.copy_from_slice(src_px),
+    }
+}
+
+fn bytemuck_rgba_slice(bytes: &[u8]) -> &[[u8; 4]] {
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const [u8; 4], bytes.len() / 4) }
+}
+
+fn bytemuck_rgba_slice_mut(bytes: &mut [u8]) -> &mut [[u8; 4]] {
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut [u8; 4], bytes.len() / 4) }
+}
