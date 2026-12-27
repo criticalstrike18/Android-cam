@@ -365,10 +365,16 @@ fn main() -> eframe::Result<()> {
         });
     }
 
+    let app_icon = egui::IconData {
+        rgba: include_bytes!("../assets/awc_icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 480.0])
+            .with_icon(Arc::new(app_icon))
             .with_title("AWC Desktop - Android Webcam Client"),
         ..Default::default()
     };

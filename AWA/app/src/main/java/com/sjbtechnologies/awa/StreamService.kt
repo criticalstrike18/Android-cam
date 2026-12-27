@@ -118,7 +118,7 @@ class StreamService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AWA streaming")
             .setContentText("Direct hardware webcam active (works with screen off).")
-            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setSmallIcon(R.drawable.ic_stat_awa)
             .setContentIntent(openApp)
             .setOngoing(true)
             .addAction(

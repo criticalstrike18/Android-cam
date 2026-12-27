@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Minimal monochrome optical-link ring for Android status bar notification -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M18.8,14.2 A7.2,7.2 0 0,1 5.2,14.2"
+        android:strokeWidth="2.1"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5.2,9.8 A7.2,7.2 0 0,1 18.8,9.8"
+        android:strokeWidth="2.1"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,9.1 A2.9,2.9 0 1,1 11.99,9.1 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16.4,3.4 A8.5,8.5 0 0,1 20.6,7.6"
+        android:strokeWidth="1.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

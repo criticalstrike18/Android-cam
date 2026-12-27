@@ -23,6 +23,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: CLIENT/awc-gui
