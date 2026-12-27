@@ -848,8 +848,9 @@ pub fn stream_worker(
                                         let n = perf_frames.max(1) as f32;
                                         let dt = last_perf_report.elapsed().as_secs_f32().max(0.001);
                                         println!(
-                                            "[Perf] backend={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} drop_stale={} src={}x{} color={}",
+                                            "[Perf] backend={} vcam={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} drop_stale={} src={}x{} color={}",
                                             decoder.backend_label(),
+                                            vcam.backend_name(),
                                             perf_frames as f32 / dt,
                                             perf_dec_ms / n,
                                             perf_gpu_ms / n,

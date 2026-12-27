@@ -4,10 +4,18 @@ use virtualcam::camera::available_backends;
 use virtualcam::pixel_format::PixelFormat;
 use virtualcam::Camera;
 
+use crate::platform::mf_vcam::MfVirtualCamera;
+
 const OBS_GUID: &str = "{A3FCE0F5-3493-419F-958A-ABA1250EC20B}";
 
+enum Backend {
+    Mf(MfVirtualCamera),
+    Obs(Camera),
+    None,
+}
+
 pub struct VirtualCamera {
-    camera: Option<Camera>,
+    backend: Backend,
     pub width: u32,
     pub height: u32,
 }
@@ -100,26 +108,62 @@ fn ensure_bundled_driver_installed() {
 
 impl VirtualCamera {
     pub fn new(width: u32, height: u32, fps: f64) -> Self {
-        ensure_bundled_driver_installed();
+        let force_obs = std::env::var("AWC_VCAM_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("obs"))
+            .unwrap_or(false);
 
+        if !force_obs {
+            match MfVirtualCamera::start() {
+                Ok(mf) => {
+                    return Self {
+                        backend: Backend::Mf(mf),
+                        width,
+                        height,
+                    };
+                }
+                Err(e) => {
+                    println!(
+                        "[VirtualCam] Dedicated MF camera unavailable ({e}); falling back to OBS Virtual Camera."
+                    );
+                }
+            }
+        }
+
+        ensure_bundled_driver_installed();
         let backends = available_backends();
         println!("[VirtualCam] Available virtual camera backends: {:?}", backends);
 
         let mut cam = Self {
-            camera: None,
+            backend: Backend::None,
             width,
             height,
         };
-        cam.build_camera(fps);
+        cam.build_obs_camera(fps);
         cam
     }
 
-    /// Rebuilds the camera at new dimensions without re-running the driver
-    /// installation check (no repeated `reg query`, no repeat UAC risk).
-    /// Called when the stream's native resolution changes so the virtual camera
-    /// publishes full-resolution frames instead of a fixed downscale.
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Mf(_) => "mf:AWC Camera",
+            Backend::Obs(_) => "obs:OBS Virtual Camera",
+            Backend::None => "none",
+        }
+    }
+
+    /// Rebuilds the camera at new dimensions when required.
+    /// The dedicated Media Foundation backend (`AWC Camera`) carries `(w, h)` in
+    /// every frame header and scales on the fly — zero teardown, zero stall.
     pub fn recreate(&mut self, width: u32, height: u32, fps: f64) {
         if self.width == width && self.height == height {
+            return;
+        }
+        if matches!(self.backend, Backend::Mf(_)) {
+            self.width = width;
+            self.height = height;
+            println!(
+                "[VirtualCam] AWC Camera seamless resolution switch -> {}x{} (no rebuild)",
+                width, height
+            );
             return;
         }
         println!(
@@ -129,18 +173,18 @@ impl VirtualCamera {
         // Drop the old camera BEFORE building the new one: the OBS driver holds
         // the device exclusively, so building while the old instance is alive
         // always fails with "already in use".
-        self.camera = None;
+        self.backend = Backend::None;
         self.width = width;
         self.height = height;
-        self.build_camera(fps);
-        if self.camera.is_none() {
+        self.build_obs_camera(fps);
+        if matches!(self.backend, Backend::None) {
             eprintln!("[VirtualCam] Rebuild failed; publishing paused until the driver recovers.");
         }
     }
 
-    fn build_camera(&mut self, fps: f64) {
+    fn build_obs_camera(&mut self, fps: f64) {
         // Build with native NV12 format for zero-overhead direct shared-memory publishing
-        self.camera = match Camera::builder(self.width, self.height, fps)
+        self.backend = match Camera::builder(self.width, self.height, fps)
             .format(PixelFormat::NV12)
             .build()
         {
@@ -149,31 +193,28 @@ impl VirtualCamera {
                     "[VirtualCam] Virtual camera active via OBS Virtual Camera / Media Foundation ({}x{} @ {:.1} fps, native NV12)",
                     self.width, self.height, fps
                 );
-                Some(c)
+                Backend::Obs(c)
             }
             Err(e) => {
                 eprintln!(
                     "[VirtualCam] Warning: Could not initialize virtual camera driver: {}. Desktop preview will continue.",
                     e
                 );
-                None
+                Backend::None
             }
         };
     }
 
-    /// Zero-overhead native NV12 frame publishing directly to OBS virtual camera shared memory.
-    ///
-    /// Returns `Err` when no virtual camera is present, rather than a silent
-    /// `Ok(())`. Reporting success here made the FPS and frame counters claim a
-    /// working virtual camera on machines where the driver never came up.
+    /// Publishes packed NV12 to the active virtual camera backend.
     pub fn send_nv12(&mut self, nv12_data: &[u8]) -> Result<(), String> {
-        match self.camera.as_mut() {
-            Some(cam) => cam.send(nv12_data).map_err(|e| e.to_string()),
-            None => Err("no virtual camera available (driver not initialised)".to_string()),
+        match &mut self.backend {
+            Backend::Mf(mf) => mf.send_nv12(self.width, self.height, nv12_data),
+            Backend::Obs(cam) => cam.send(nv12_data).map_err(|e| e.to_string()),
+            Backend::None => Err("no virtual camera available (driver not initialised)".to_string()),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.camera.is_some()
+        !matches!(self.backend, Backend::None)
     }
 }
