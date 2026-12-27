@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a reproducible issue in AWA, AWC Desktop, or AWC Camera.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop (AWC / awc-gui.exe)
+        - Android (AWA)
+        - Virtual Camera (awc_mf_vcam.dll)
+        - Installer / Releases
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. v1.2.0
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - Phone model & Android version:
+        - PC OS & GPU:
+        - Transport: USB (ADB) / Wi-Fi
+        - Resolution & codec: e.g. 4K30 H.265
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Perf Output
+      description: Paste any `[Perf]`, `[VirtualCam]`, or error lines.
+      render: text

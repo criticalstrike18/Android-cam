@@ -11,13 +11,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
   desktop:
     name: Desktop (awc-gui) - Windows
     runs-on: windows-latest
     defaults:
       run:
-        working-directory: CLIENT/awc-gui
+        working-directory: desktop
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +33,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: CLIENT/awc-gui
+          workspaces: desktop
 
       - name: Run unit tests
         run: cargo test -- --skip test_mf_roundtrip
@@ -41,7 +45,81 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: awc-gui-windows-x64
-          path: CLIENT/awc-gui/target/release/awc-gui.exe
+          path: desktop/target/release/awc-gui.exe
+          retention-days: 14
+
+  vcam-dll:
+    name: Virtual Cam (awc_mf_vcam.dll) - Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile awc_mf_vcam.dll
+        shell: cmd
+        run: |
+          cd vcam
+          cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
+          dumpbin /EXPORTS awc_mf_vcam.dll
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllGetClassObject" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllCanUnloadNow" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllRegisterServer" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllUnregisterServer" >nul || exit /b 1
+
+      - name: Upload awc_mf_vcam.dll + install-vcam.ps1
+        uses: actions/upload-artifact@v4
+        with:
+          name: awc-mf-vcam-windows-x64
+          path: |
+            vcam/awc_mf_vcam.dll
+            vcam/install-vcam.ps1
+          retention-days: 14
+
+  installer:
+    name: Windows Installer (Inno Setup)
+    needs: [desktop, vcam-dll]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: awc-gui-windows-x64
+          path: dist/awc-windows-x64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: awc-mf-vcam-windows-x64
+          path: dist/awc-windows-x64
+
+      - name: Stage bundle and compile AWC-Setup installer
+        shell: pwsh
+        run: |
+          Copy-Item desktop/assets/awc.ico dist/awc-windows-x64/
+          Copy-Item README.md dist/awc-windows-x64/
+          Copy-Item LICENSE dist/awc-windows-x64/
+
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $ver = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$ver" desktop/installer/awc-setup.iss
+          Get-Item "dist/AWC-Setup-v$ver-windows-x64.exe" | Select-Object Name, Length
+
+      - name: Upload Windows Setup Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: awc-setup-windows-x64
+          path: dist/AWC-Setup-*-windows-x64.exe
           retention-days: 14
 
   android:
@@ -49,7 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: AWA
+        working-directory: android
     steps:
       - uses: actions/checkout@v4
 
@@ -70,35 +148,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: awa-debug-apk
-          path: AWA/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 14
-
-  vcam-dll:
-    name: Virtual Cam (awc_mf_vcam.dll) - Windows
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Compile awc_mf_vcam.dll
-        shell: cmd
-        run: |
-          cd CLIENT\awc-vcam
-          cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
-          dumpbin /EXPORTS awc_mf_vcam.dll
-          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllGetClassObject" >nul || exit /b 1
-          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllCanUnloadNow" >nul || exit /b 1
-          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllRegisterServer" >nul || exit /b 1
-          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllUnregisterServer" >nul || exit /b 1
-
-      - name: Upload awc_mf_vcam.dll + install-vcam.ps1
-        uses: actions/upload-artifact@v4
-        with:
-          name: awc-mf-vcam-windows-x64
-          path: |
-            CLIENT/awc-vcam/awc_mf_vcam.dll
-            CLIENT/awc-vcam/install-vcam.ps1
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14

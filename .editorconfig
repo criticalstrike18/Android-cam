@@ -1,0 +1,33 @@
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+charset = utf-8
+trim_trailing_whitespace = true
+
+[*.rs]
+indent_style = space
+indent_size = 4
+
+[*.slint]
+indent_style = space
+indent_size = 4
+
+[*.kt]
+indent_style = space
+indent_size = 4
+
+[*.{cpp,h}]
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,toml,json,xml}]
+indent_style = space
+indent_size = 2
+
+[*.{ps1,iss,bat,cmd}]
+end_of_line = crlf
+
+[*.md]
+trim_trailing_whitespace = false

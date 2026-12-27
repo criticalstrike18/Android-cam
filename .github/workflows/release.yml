@@ -22,7 +22,7 @@ env:
 
 jobs:
   desktop-release:
-    name: Build Release Desktop + VCam Bundle (Windows x64)
+    name: Build Release Desktop + Installer (Windows x64)
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
@@ -38,12 +38,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: CLIENT/awc-gui
+          workspaces: desktop
 
       - name: Compile awc_mf_vcam.dll
         shell: cmd
         run: |
-          cd CLIENT\awc-vcam
+          cd vcam
           cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
           dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllGetClassObject" >nul || exit /b 1
           dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllCanUnloadNow" >nul || exit /b 1
@@ -51,29 +51,42 @@ jobs:
           dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllUnregisterServer" >nul || exit /b 1
 
       - name: Build release awc-gui.exe (Slint + Skia)
-        working-directory: CLIENT/awc-gui
+        working-directory: desktop
         run: cargo build --release
 
-      - name: Package awc-windows-x64.zip
+      - name: Package zip, portable exe, and Inno Setup installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/awc-windows-x64 | Out-Null
-          Copy-Item CLIENT/awc-gui/target/release/awc-gui.exe dist/awc-windows-x64/
-          Copy-Item CLIENT/awc-vcam/awc_mf_vcam.dll dist/awc-windows-x64/
-          Copy-Item CLIENT/awc-vcam/install-vcam.ps1 dist/awc-windows-x64/
-          Copy-Item CLIENT/awc-gui/assets/awc.ico dist/awc-windows-x64/
+          Copy-Item desktop/target/release/awc-gui.exe dist/awc-windows-x64/
+          Copy-Item vcam/awc_mf_vcam.dll dist/awc-windows-x64/
+          Copy-Item vcam/install-vcam.ps1 dist/awc-windows-x64/
+          Copy-Item desktop/assets/awc.ico dist/awc-windows-x64/
           Copy-Item README.md dist/awc-windows-x64/
           Copy-Item LICENSE dist/awc-windows-x64/
           Compress-Archive -Path dist/awc-windows-x64/* -DestinationPath dist/awc-windows-x64.zip -Force
-          Copy-Item CLIENT/awc-gui/target/release/awc-gui.exe dist/awc-gui.exe -Force
+          Copy-Item desktop/target/release/awc-gui.exe dist/awc-gui.exe -Force
+
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $ver = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$ver" desktop/installer/awc-setup.iss
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: awc-release-windows-x64
           path: |
-            dist/awc-gui.exe
+            dist/AWC-Setup-*-windows-x64.exe
             dist/awc-windows-x64.zip
+            dist/awc-gui.exe
           retention-days: 30
 
       - name: Publish to GitHub Release
@@ -81,8 +94,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/awc-gui.exe
+            dist/AWC-Setup-*-windows-x64.exe
             dist/awc-windows-x64.zip
+            dist/awc-gui.exe
           generate_release_notes: true
 
   android-release:
@@ -91,7 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: AWA
+        working-directory: android
     steps:
       - uses: actions/checkout@v4
         with:
