@@ -77,12 +77,15 @@ object AwaStreamHost {
     @Volatile private var deviceOrientationDeg = 0
     @Volatile private var sensorOrientationDeg = 90
 
-    fun ensureInitialized(context: Context) {
+    fun ensureInitialized(context: Context, autoPauseInitially: Boolean = false) {
         if (initialized) return
         synchronized(this) {
             if (initialized) return
             val app = context.applicationContext
             appContext = app
+            if (autoPauseInitially) {
+                autoPaused = true
+            }
 
             val rs = RawStreamServer(
                 port = RawStreamServer.DEFAULT_PORT,
@@ -90,7 +93,7 @@ object AwaStreamHost {
                     val count = rawServer?.clientCount?.get() ?: 0
                     _state.value = _state.value.copy(clientCount = count)
                     cancelIdlePause()
-                    if (autoPaused && _state.value.streamRequested) {
+                    if ((autoPaused || !_state.value.isStreaming) && _state.value.streamRequested) {
                         Log.i("AWA", "Client connected — waking camera from idle auto-pause")
                         scope.launch { startStreaming() }
                     }

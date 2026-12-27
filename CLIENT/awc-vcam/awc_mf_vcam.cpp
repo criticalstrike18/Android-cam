@@ -33,6 +33,23 @@ static HRESULT WriteRegStr(HKEY root, const wchar_t* subKey, const wchar_t* valu
     return HRESULT_FROM_WIN32(rc);
 }
 
+static void SignalConsumerActive(bool active) {
+    HANDLE h = CreateFileW(
+        AWC_VCAM_CTRL_PIPE_NAME,
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint8_t msg = active ? 1u : 0u;
+    DWORD written = 0;
+    WriteFile(h, &msg, 1, &written, nullptr);
+    CloseHandle(h);
+}
+
 // Fast SRWLock RAII guard
 struct SrwGuard {
     SRWLOCK* lock;
@@ -627,6 +644,9 @@ public:
     }
 
     void ShutdownInternal() {
+        if (_consumerActive.exchange(false, std::memory_order_acq_rel)) {
+            SignalConsumerActive(false);
+        }
         _receiver.Stop();
         SrwGuard g(&_lock);
         if (_queue) { _queue->Shutdown(); SafeRelease(_queue); }
@@ -721,9 +741,15 @@ public:
             _queue->QueueEventParamUnk(MENewStream, GUID_NULL, S_OK, static_cast<IMFMediaStream*>(_stream));
             hr = _stream->Start(chosenType);
             if (FAILED(hr)) { SafeRelease(chosenType); return hr; }
+            if (!_consumerActive.exchange(true, std::memory_order_acq_rel)) {
+                SignalConsumerActive(true);
+            }
         } else {
             _pd->DeselectStream(0);
             _stream->Stop();
+            if (_consumerActive.exchange(false, std::memory_order_acq_rel)) {
+                SignalConsumerActive(false);
+            }
         }
         SafeRelease(chosenType);
 
@@ -737,6 +763,9 @@ public:
     }
 
     STDMETHODIMP Stop() override {
+        if (_consumerActive.exchange(false, std::memory_order_acq_rel)) {
+            SignalConsumerActive(false);
+        }
         SrwGuard g(&_lock);
         if (!_queue || !_pd || !_stream) return MF_E_SHUTDOWN;
         _stream->Stop();
@@ -807,6 +836,7 @@ private:
     IMFPresentationDescriptor* _pd = nullptr;
     AwcMediaStream* _stream = nullptr;
     PipeReceiver _receiver;
+    std::atomic<bool> _consumerActive{ false };
 };
 
 class AwcActivator : public IMFActivate {

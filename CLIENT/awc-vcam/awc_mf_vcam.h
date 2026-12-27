@@ -10,6 +10,7 @@ static const GUID CLSID_AwcVCam = {
 
 static const wchar_t* AWC_VCAM_CLSID_STR = L"{7A8E2B41-9D3C-4E5F-B2A1-6C4D8E0F1A23}";
 static const wchar_t* AWC_VCAM_PIPE_NAME = L"\\\\.\\pipe\\AWC_MF_VCam_v1";
+static const wchar_t* AWC_VCAM_CTRL_PIPE_NAME = L"\\\\.\\pipe\\AWC_MF_VCam_Ctrl_v1";
 
 #pragma pack(push, 1)
 struct AwcFrameHeader {

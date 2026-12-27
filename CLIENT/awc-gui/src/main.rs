@@ -54,6 +54,8 @@ Desktop pipeline options:
   --vcam auto|mf|obs      Virtual camera backend (default auto).
   --blur off|auto|nvidia  Background blur matte backend (default off).
   --blur-strength <0..1>  Dual-Kawase bokeh strength (default 0.65).
+  --idle-timeout-secs <N> Disconnect phone after N seconds with no AWC Camera app
+                          active (default 600 = 10 min; 0 disables cutoff).
   --save-frame <path.ppm> Save one full-res processed frame after 30 live frames.
 ";
 
@@ -177,6 +179,9 @@ fn seed_state(cli: &CliArgs) -> Arc<Mutex<SharedAppState>> {
     }
     if let Some(ref p) = cli.save_frame {
         s.save_frame_path = Some(p.clone());
+    }
+    if let Some(t) = cli.idle_timeout_secs {
+        s.idle_timeout_secs = t;
     }
     Arc::new(Mutex::new(s))
 }

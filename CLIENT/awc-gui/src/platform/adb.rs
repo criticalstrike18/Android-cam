@@ -80,3 +80,23 @@ pub fn run_adb_forward() -> Result<String, String> {
     run_single_forward(&serial, 8555)?;
     Ok("ADB port forwards (8080, 8554 & 8555) active".into())
 }
+
+/// Launches `AWA` on the connected Android device when waking from deep sleep
+/// if Android killed the process or after a reboot.
+pub fn launch_awa_app() -> Result<(), String> {
+    let serial = usb_device_serial();
+    let mut cmd = Command::new("adb");
+    if let Some(s) = serial {
+        cmd.args(["-s", &s]);
+    }
+    cmd.args(["shell", "am", "start", "-n", "com.sjbtechnologies.awa/.MainActivity"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("adb am start error: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+    Ok(())
+}

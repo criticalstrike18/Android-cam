@@ -142,6 +142,9 @@ pub struct SharedAppState {
     pub vcam_backend: Option<String>,
     /// One-shot diagnostic output path for saving a processed upright `.ppm` frame.
     pub save_frame_path: Option<String>,
+    /// Seconds with zero `AWC Camera` consumers before disconnecting `:8555` so
+    /// the phone releases Camera2 completely (`0` disables idle cutoff).
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for SharedAppState {
@@ -183,6 +186,7 @@ impl Default for SharedAppState {
             blur_strength: 0.65,
             vcam_backend: None,
             save_frame_path: None,
+            idle_timeout_secs: 600,
         }
     }
 }

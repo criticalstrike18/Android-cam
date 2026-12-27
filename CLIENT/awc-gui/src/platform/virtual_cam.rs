@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use virtualcam::camera::available_backends;
 use virtualcam::pixel_format::PixelFormat;
 use virtualcam::Camera;
@@ -232,5 +234,30 @@ impl VirtualCamera {
 
     pub fn is_active(&self) -> bool {
         !matches!(self.backend, Backend::None)
+    }
+
+    pub fn supports_consumer_idle(&self) -> bool {
+        matches!(self.backend, Backend::Mf(_))
+    }
+
+    pub fn is_consumer_active(&self) -> bool {
+        match &self.backend {
+            Backend::Mf(mf) => mf.is_consumer_active(),
+            _ => true,
+        }
+    }
+
+    pub fn consumer_idle_duration(&self) -> Duration {
+        match &self.backend {
+            Backend::Mf(mf) => mf.consumer_idle_duration(),
+            _ => Duration::ZERO,
+        }
+    }
+
+    pub fn wait_for_consumer_wake(&self, max_wait: Duration, running: &AtomicBool) -> bool {
+        match &self.backend {
+            Backend::Mf(mf) => mf.wait_for_consumer_wake(max_wait, running),
+            _ => true,
+        }
     }
 }

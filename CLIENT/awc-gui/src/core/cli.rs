@@ -30,6 +30,7 @@ pub struct CliArgs {
     pub blur: Option<BlurMode>,
     pub blur_strength: Option<f32>,
     pub save_frame: Option<String>,
+    pub idle_timeout_secs: Option<u64>,
 }
 
 impl CliArgs {
@@ -235,6 +236,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 out.blur_strength = Some(clamp_blur_strength(parsed));
             }
             "--save-frame" => out.save_frame = Some(take_val(flag, inline, &mut idx)?),
+            "--idle-timeout-secs" => {
+                let v = take_val(flag, inline, &mut idx)?;
+                out.idle_timeout_secs = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --idle-timeout-secs '{v}'"))?,
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         idx += 1;

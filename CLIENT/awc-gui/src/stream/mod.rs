@@ -712,9 +712,15 @@ pub fn stream_worker(
     let mut ever_live = false;
 
     while running.load(Ordering::SeqCst) {
-        let (phone_ip, is_connected, generation) = {
+        let (phone_ip, is_connected, generation, idle_timeout_secs, conn_mode) = {
             let s = state.lock().unwrap();
-            (s.phone_ip.clone(), s.connected, s.switch_generation)
+            (
+                s.phone_ip.clone(),
+                s.connected,
+                s.switch_generation,
+                s.idle_timeout_secs,
+                s.connection_mode.clone(),
+            )
         };
 
         if !is_connected {
@@ -722,6 +728,30 @@ pub fn stream_worker(
             set_stream_stage(&state, StreamStage::Idle);
             thread::sleep(Duration::from_millis(100));
             continue;
+        }
+
+        // If dedicated MF camera (`AWC Camera`) has had zero consuming apps past
+        // the idle timeout (default 10 min), keep `:8555` disconnected so the
+        // phone closes Camera2/ISP completely, and wake instantly on Start().
+        if let Some(ref vc) = vcam {
+            if idle_timeout_secs > 0
+                && vc.supports_consumer_idle()
+                && vc.consumer_idle_duration() >= Duration::from_secs(idle_timeout_secs)
+            {
+                set_stream_stage(&state, StreamStage::Idle);
+                if vc.wait_for_consumer_wake(Duration::from_millis(500), &running) {
+                    println!("[StreamWorker] App opened AWC Camera — waking phone camera!");
+                    if conn_mode == "usb" {
+                        let _ = crate::platform::adb::run_adb_forward();
+                        if ActiveSession::connect(&phone_ip).is_err() {
+                            let _ = crate::platform::adb::launch_awa_app();
+                            thread::sleep(Duration::from_millis(900));
+                        }
+                    }
+                } else {
+                    continue;
+                }
+            }
         }
 
         // Adopt a racer that already locked the requested endpoint (the serving
@@ -803,7 +833,7 @@ pub fn stream_worker(
         let mut live_frames_this_session = 0u64;
 
         while running.load(Ordering::SeqCst) {
-            let (connected_now, want_ip, want_gen, blur_mode_str, blur_strength) = {
+            let (connected_now, want_ip, want_gen, blur_mode_str, blur_strength, idle_timeout_secs) = {
                 let s = state.lock().unwrap();
                 (
                     s.connected,
@@ -811,8 +841,23 @@ pub fn stream_worker(
                     s.switch_generation,
                     s.blur_mode.clone(),
                     s.blur_strength,
+                    s.idle_timeout_secs,
                 )
             };
+            if let Some(ref vc) = vcam {
+                if idle_timeout_secs > 0
+                    && vc.supports_consumer_idle()
+                    && vc.consumer_idle_duration() >= Duration::from_secs(idle_timeout_secs)
+                {
+                    println!(
+                        "[StreamWorker] No app used AWC Camera for {}s — disconnecting stream so phone releases camera.",
+                        idle_timeout_secs
+                    );
+                    racer = None;
+                    set_stream_stage(&state, StreamStage::Idle);
+                    break;
+                }
+            }
             let blur_mode = BlurMode::parse(&blur_mode_str).unwrap_or(BlurMode::Off);
             if blur_mode != last_blur_mode {
                 if blur_mode != BlurMode::Off {

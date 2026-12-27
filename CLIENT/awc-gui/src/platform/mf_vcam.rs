@@ -10,11 +10,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const AWC_VCAM_CLSID_STR: &str = "{7A8E2B41-9D3C-4E5F-B2A1-6C4D8E0F1A23}";
 pub const AWC_VCAM_FRIENDLY_NAME: &str = "AWC Camera";
 pub const AWC_VCAM_PIPE_NAME: &str = r"\\.\pipe\AWC_MF_VCam_v1";
+pub const AWC_VCAM_CTRL_PIPE_NAME: &str = r"\\.\pipe\AWC_MF_VCam_Ctrl_v1";
 pub const AWC_FRAME_MAGIC: &[u8; 4] = b"AWCF";
 pub const AWC_FRAME_VERSION: u32 = 1;
 pub const AWC_FRAME_HEADER_BYTES: usize = 24;
@@ -102,6 +103,67 @@ impl<T> LatestFrameSlot<T> {
     }
 }
 
+/// Tracks whether any Windows Camera Frame Server client (Meet, Teams, Zoom,
+/// Instagram, Camera app) currently has `AWC Camera` started.
+pub struct ConsumerActivity {
+    active: AtomicBool,
+    last_inactive_at: Mutex<Instant>,
+    wake_cv: Condvar,
+}
+
+impl Default for ConsumerActivity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConsumerActivity {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            last_inactive_at: Mutex::new(Instant::now()),
+            wake_cv: Condvar::new(),
+        }
+    }
+
+    pub fn set_active(&self, is_active: bool) {
+        self.active.store(is_active, Ordering::SeqCst);
+        let mut t = self.last_inactive_at.lock().unwrap();
+        if !is_active {
+            *t = Instant::now();
+        }
+        self.wake_cv.notify_all();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        if self.is_active() {
+            Duration::ZERO
+        } else {
+            self.last_inactive_at.lock().unwrap().elapsed()
+        }
+    }
+
+    pub fn wait_for_active(&self, max_wait: Duration, running: &AtomicBool) -> bool {
+        let guard = self.last_inactive_at.lock().unwrap();
+        if self.is_active() {
+            return true;
+        }
+        if !running.load(Ordering::SeqCst) {
+            return false;
+        }
+        let _ = self.wake_cv.wait_timeout(guard, max_wait).unwrap();
+        self.is_active()
+    }
+
+    pub fn wake_all(&self) {
+        self.wake_cv.notify_all();
+    }
+}
+
 struct PendingFrame {
     header: AwcFrameHeader,
     nv12: Vec<u8>,
@@ -141,8 +203,10 @@ pub struct MfVirtualCamera {
     vcam: Option<windows::Win32::Media::MediaFoundation::IMFVirtualCamera>,
     slot: Arc<LatestFrameSlot<PendingFrame>>,
     recycle_buf: Arc<Mutex<Vec<Vec<u8>>>>,
+    consumer: Arc<ConsumerActivity>,
     running: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
+    ctrl_reader: Option<JoinHandle<()>>,
     pub frames_written: Arc<AtomicU64>,
 }
 
@@ -168,6 +232,7 @@ impl MfVirtualCamera {
 
         let slot = Arc::new(LatestFrameSlot::new());
         let recycle_buf = Arc::new(Mutex::new(Vec::with_capacity(2)));
+        let consumer = Arc::new(ConsumerActivity::new());
         let running = Arc::new(AtomicBool::new(true));
         let frames_written = Arc::new(AtomicU64::new(0));
 
@@ -180,6 +245,14 @@ impl MfVirtualCamera {
                 .name("awc-mf-vcam-pipe".into())
                 .spawn(move || pipe_writer_loop(slot_c, rec_c, run_c, fw_c))
                 .map_err(|e| format!("spawn pipe writer: {e}"))?
+        };
+        let ctrl_reader = {
+            let cons_c = consumer.clone();
+            let run_c = running.clone();
+            thread::Builder::new()
+                .name("awc-mf-vcam-ctrl".into())
+                .spawn(move || ctrl_pipe_reader_loop(cons_c, run_c))
+                .map_err(|e| format!("spawn ctrl pipe reader: {e}"))?
         };
 
         let vcam = unsafe {
@@ -206,10 +279,24 @@ impl MfVirtualCamera {
             vcam: Some(vcam),
             slot,
             recycle_buf,
+            consumer,
             running,
             writer: Some(writer),
+            ctrl_reader: Some(ctrl_reader),
             frames_written,
         })
+    }
+
+    pub fn is_consumer_active(&self) -> bool {
+        self.consumer.is_active()
+    }
+
+    pub fn consumer_idle_duration(&self) -> Duration {
+        self.consumer.idle_duration()
+    }
+
+    pub fn wait_for_consumer_wake(&self, max_wait: Duration, running: &AtomicBool) -> bool {
+        self.consumer.wait_for_active(max_wait, running)
     }
 
     /// Non-blocking latest-frame publish with recycled NV12 buffers (zero per-frame
@@ -250,6 +337,7 @@ impl Drop for MfVirtualCamera {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.slot.wake_all();
+        self.consumer.wake_all();
         // Open/close dummy pipe client? Not needed if writer exits on non-blocking or pipe close.
         if let Some(cam) = self.vcam.take() {
             unsafe {
@@ -257,12 +345,12 @@ impl Drop for MfVirtualCamera {
                 let _ = cam.Shutdown();
             }
         }
-        // Wake ConnectNamedPipe if the writer is waiting for a FrameServer client.
+        // Wake ConnectNamedPipe on both frame & control pipes so worker threads exit promptly.
         unsafe {
             use windows::core::w;
-            use windows::Win32::Foundation::{CloseHandle, GENERIC_READ};
+            use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
             use windows::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             };
             if let Ok(h) = CreateFileW(
                 w!(r"\\.\pipe\AWC_MF_VCam_v1"),
@@ -275,10 +363,103 @@ impl Drop for MfVirtualCamera {
             ) {
                 let _ = CloseHandle(h);
             }
+            if let Ok(h) = CreateFileW(
+                w!(r"\\.\pipe\AWC_MF_VCam_Ctrl_v1"),
+                GENERIC_WRITE.0,
+                FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            ) {
+                let _ = CloseHandle(h);
+            }
         }
         if let Some(h) = self.writer.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.ctrl_reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ctrl_pipe_reader_loop(consumer: Arc<ConsumerActivity>, running: Arc<AtomicBool>) {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    unsafe {
+        // Grant LOCAL SERVICE (FrameServer Session 0) write access for 1-byte Start/Stop signals.
+        let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)(A;;GA;;;OW)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: if sd_ok { sd.0 } else { std::ptr::null_mut() },
+            bInheritHandle: false.into(),
+        };
+
+        let pipe = CreateNamedPipeW(
+            w!(r"\\.\pipe\AWC_MF_VCam_Ctrl_v1"),
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            4,
+            4096,
+            4096,
+            0,
+            if sd_ok { Some(&sa) } else { None },
+        );
+        if pipe.is_invalid() {
+            eprintln!(
+                "[VirtualCam] Ctrl pipe creation failed: {:?}",
+                windows::Win32::Foundation::GetLastError()
+            );
+            if sd_ok {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            return;
+        }
+        if sd_ok {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+
+        while running.load(Ordering::Relaxed) {
+            let connected = ConnectNamedPipe(pipe, None).is_ok()
+                || windows::Win32::Foundation::GetLastError()
+                    == windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+            if !connected {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let mut b = [0u8; 1];
+            let mut read = 0u32;
+            if running.load(Ordering::Relaxed)
+                && ReadFile(pipe, Some(&mut b), Some(&mut read), None).is_ok()
+                && read == 1
+            {
+                let active = b[0] != 0;
+                consumer.set_active(active);
+            }
+            let _ = DisconnectNamedPipe(pipe);
+        }
+
+        let _ = CloseHandle(pipe);
     }
 }
 
@@ -406,5 +587,14 @@ impl MfVirtualCamera {
     }
     pub fn overwritten_frames(&self) -> u64 {
         0
+    }
+    pub fn is_consumer_active(&self) -> bool {
+        false
+    }
+    pub fn consumer_idle_duration(&self) -> Duration {
+        Duration::ZERO
+    }
+    pub fn wait_for_consumer_wake(&self, _max_wait: Duration, _running: &AtomicBool) -> bool {
+        false
     }
 }
