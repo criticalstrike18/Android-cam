@@ -68,6 +68,8 @@ fn cli_flags_and_json_payload() {
         "nvidia",
         "--blur-strength",
         "1.4",
+        "--save-frame",
+        "out.ppm",
     ]
     .into_iter()
     .map(String::from)
@@ -83,6 +85,7 @@ fn cli_flags_and_json_payload() {
     assert_eq!(parsed.vcam.as_deref(), Some("mf"));
     assert_eq!(parsed.blur, Some(BlurMode::Nvidia));
     assert_eq!(parsed.blur_strength, Some(1.0));
+    assert_eq!(parsed.save_frame.as_deref(), Some("out.ppm"));
     assert!(parse_bool_flag("on").unwrap());
     assert!(!parse_bool_flag("off").unwrap());
 

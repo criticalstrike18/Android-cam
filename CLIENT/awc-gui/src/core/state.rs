@@ -140,6 +140,8 @@ pub struct SharedAppState {
     pub blur_strength: f32,
     /// Optional virtual camera backend override (`None`/`"auto"`, `"mf"`, `"obs"`).
     pub vcam_backend: Option<String>,
+    /// One-shot diagnostic output path for saving a processed upright `.ppm` frame.
+    pub save_frame_path: Option<String>,
 }
 
 impl Default for SharedAppState {
@@ -180,6 +182,7 @@ impl Default for SharedAppState {
             blur_mode: "off".to_string(),
             blur_strength: 0.65,
             vcam_backend: None,
+            save_frame_path: None,
         }
     }
 }

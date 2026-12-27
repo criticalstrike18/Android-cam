@@ -140,6 +140,7 @@ pub fn is_mf_vcam_registered() -> bool {
 pub struct MfVirtualCamera {
     vcam: Option<windows::Win32::Media::MediaFoundation::IMFVirtualCamera>,
     slot: Arc<LatestFrameSlot<PendingFrame>>,
+    recycle_buf: Arc<Mutex<Vec<Vec<u8>>>>,
     running: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
     pub frames_written: Arc<AtomicU64>,
@@ -166,16 +167,18 @@ impl MfVirtualCamera {
         }
 
         let slot = Arc::new(LatestFrameSlot::new());
+        let recycle_buf = Arc::new(Mutex::new(Vec::with_capacity(2)));
         let running = Arc::new(AtomicBool::new(true));
         let frames_written = Arc::new(AtomicU64::new(0));
 
         let writer = {
             let slot_c = slot.clone();
+            let rec_c = recycle_buf.clone();
             let run_c = running.clone();
             let fw_c = frames_written.clone();
             thread::Builder::new()
                 .name("awc-mf-vcam-pipe".into())
-                .spawn(move || pipe_writer_loop(slot_c, run_c, fw_c))
+                .spawn(move || pipe_writer_loop(slot_c, rec_c, run_c, fw_c))
                 .map_err(|e| format!("spawn pipe writer: {e}"))?
         };
 
@@ -202,25 +205,37 @@ impl MfVirtualCamera {
         Ok(Self {
             vcam: Some(vcam),
             slot,
+            recycle_buf,
             running,
             writer: Some(writer),
             frames_written,
         })
     }
 
-    /// Non-blocking latest-frame publish. Never stalls the decode thread.
+    /// Non-blocking latest-frame publish with recycled NV12 buffers (zero per-frame
+    /// 12.4 MB heap churn at 4K30).
     pub fn send_nv12(&self, width: u32, height: u32, nv12: &[u8]) -> Result<(), String> {
         let expected = (width as usize) * (height as usize) * 3 / 2;
         if nv12.len() < expected {
             return Err("NV12 buffer smaller than width*height*3/2".into());
         }
+        let mut buf = self
+            .recycle_buf
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(expected));
+        if buf.len() != expected {
+            buf.resize(expected, 0);
+        }
+        buf.copy_from_slice(&nv12[..expected]);
         self.slot.publish(PendingFrame {
             header: AwcFrameHeader {
                 width,
                 height,
                 pts_100ns: now_100ns(),
             },
-            nv12: nv12[..expected].to_vec(),
+            nv12: buf,
         });
         Ok(())
     }
@@ -270,6 +285,7 @@ impl Drop for MfVirtualCamera {
 #[cfg(windows)]
 fn pipe_writer_loop(
     slot: Arc<LatestFrameSlot<PendingFrame>>,
+    recycle_buf: Arc<Mutex<Vec<Vec<u8>>>>,
     running: Arc<AtomicBool>,
     frames_written: Arc<AtomicU64>,
 ) {
@@ -364,6 +380,11 @@ fn pipe_writer_loop(
                     break;
                 }
                 frames_written.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut pool) = recycle_buf.lock() {
+                    if pool.len() < 2 {
+                        pool.push(frame.nv12);
+                    }
+                }
             }
             let _ = DisconnectNamedPipe(pipe);
         }

@@ -526,6 +526,40 @@ impl ActiveDecoder {
     }
 }
 
+/// Writes a limited-range BT.709 packed NV12 frame as a zero-dependency binary PPM (`P6`).
+fn save_nv12_bt709_ppm(path: &str, nv12: &[u8], w: u32, h: u32) -> Result<(), String> {
+    use std::io::Write;
+    let w_u = w as usize;
+    let h_u = h as usize;
+    let y_len = w_u * h_u;
+    if nv12.len() < y_len * 3 / 2 {
+        return Err("NV12 frame shorter than expected".into());
+    }
+    let y_plane = &nv12[..y_len];
+    let uv_plane = &nv12[y_len..];
+    let mut rgb = vec![0u8; y_len * 3];
+    for r in 0..h_u {
+        let uv_row = (r / 2) * w_u;
+        for c in 0..w_u {
+            let y = ((y_plane[r * w_u + c] as f32) - 16.0) * (255.0 / 219.0);
+            let uv_idx = uv_row + (c & !1);
+            let cb = ((uv_plane[uv_idx] as f32) - 128.0) * (255.0 / 224.0);
+            let cr = ((uv_plane[uv_idx + 1] as f32) - 128.0) * (255.0 / 224.0);
+            let rr = (y + 1.5748 * cr).clamp(0.0, 255.0) as u8;
+            let gg = (y - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 255.0) as u8;
+            let bb = (y + 1.8556 * cb).clamp(0.0, 255.0) as u8;
+            let di = (r * w_u + c) * 3;
+            rgb[di] = rr;
+            rgb[di + 1] = gg;
+            rgb[di + 2] = bb;
+        }
+    }
+    let mut f = std::fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
+    write!(f, "P6\n{w} {h}\n255\n").map_err(|e| e.to_string())?;
+    f.write_all(&rgb).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Offers a preview frame to the UI without ever blocking the stream thread.
 ///
 /// `try_send` on a full bounded channel returns `Err(Full)` and leaves the queued
@@ -765,6 +799,8 @@ pub fn stream_worker(
         let mut perf_gpu_ms = 0.0f32;
         let mut perf_blur_ms = 0.0f32;
         let mut perf_drop_stale = 0u64;
+        let mut perf_drop_init = 0u64;
+        let mut live_frames_this_session = 0u64;
 
         while running.load(Ordering::SeqCst) {
             let (connected_now, want_ip, want_gen, blur_mode_str, blur_strength) = {
@@ -933,7 +969,11 @@ pub fn stream_worker(
                     let (dec_target_w, dec_target_h) = rotated_dims(vc.width, vc.height, rot_deg);
                     let skip_output = is_backlog || catchup_skip;
                     if catchup_skip {
-                        perf_drop_stale += 1;
+                        if waiting_for_keyframe || live_frames_this_session < 5 {
+                            perf_drop_init += 1;
+                        } else {
+                            perf_drop_stale += 1;
+                        }
                     }
 
                     match decoder.decode_frame(
@@ -1010,11 +1050,23 @@ pub fn stream_worker(
                                 Ok(()) => {
                                     let total_f = frames_counter.fetch_add(1, Ordering::Relaxed) + 1;
                                     frame_count_period += 1;
+                                    live_frames_this_session += 1;
                                     last_published = Instant::now();
                                     if !live_announced {
                                         live_announced = true;
                                         ever_live = true;
                                         set_stream_stage(&state, StreamStage::Live);
+                                    }
+
+                                    // One-shot full-res snapshot after 30 live frames (temporal matte settled).
+                                    if live_frames_this_session == 30 {
+                                        let save_path = state.lock().ok().and_then(|mut s| s.save_frame_path.take());
+                                        if let Some(p) = save_path {
+                                            match save_nv12_bt709_ppm(&p, nv12_out, out_w, out_h) {
+                                                Ok(()) => println!("[CLI] saved processed frame ({out_w}x{out_h}) to {p}"),
+                                                Err(e) => eprintln!("[CLI] save-frame failed: {e}"),
+                                            }
+                                        }
                                     }
 
                                     if last_fps_time.elapsed() >= Duration::from_secs(1) {
@@ -1033,7 +1085,7 @@ pub fn stream_worker(
                                         let n = perf_frames.max(1) as f32;
                                         let dt = last_perf_report.elapsed().as_secs_f32().max(0.001);
                                         println!(
-                                            "[Perf] backend={} interop={} vcam={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} blur_ms={:.2} drop_stale={} src={}x{} color={}",
+                                            "[Perf] backend={} interop={} vcam={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} blur_ms={:.2} drop_stale={} init_skip={} src={}x{} color={}",
                                             decoder.backend_label(),
                                             decoder.interop_label(),
                                             vc.backend_name(),
@@ -1042,6 +1094,7 @@ pub fn stream_worker(
                                             perf_gpu_ms / n,
                                             perf_blur_ms / n,
                                             perf_drop_stale,
+                                            perf_drop_init,
                                             out_w,
                                             out_h,
                                             decoder.color_label(),
@@ -1094,9 +1147,10 @@ pub fn stream_worker(
     // Leave the last real frame on the virtual camera so consumers do not show a
     // stale or empty buffer after the stream stops. Sending a zero-length frame
     // was always a driver error and is no longer used as an implicit flush.
-    if !nv12_buf.is_empty() {
+    let final_frame = if !nv12_rot_buf.is_empty() { &nv12_rot_buf } else { &nv12_buf };
+    if !final_frame.is_empty() {
         if let Some(ref mut vc) = vcam {
-            if let Err(e) = vc.send_nv12(&nv12_buf) {
+            if let Err(e) = vc.send_nv12(final_frame) {
                 eprintln!("[StreamWorker] Final virtual camera frame failed: {}", e);
             }
         }

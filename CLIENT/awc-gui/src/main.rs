@@ -54,16 +54,24 @@ Desktop pipeline options:
   --vcam auto|mf|obs      Virtual camera backend (default auto).
   --blur off|auto|nvidia  Background blur matte backend (default off).
   --blur-strength <0..1>  Dual-Kawase bokeh strength (default 0.65).
+  --save-frame <path.ppm> Save one full-res processed frame after 30 live frames.
 ";
 
-/// Release builds set windows_subsystem="windows", so there is no console.
-/// Attach to the launching terminal, or allocate one for double-click starts.
+/// Release builds set windows_subsystem="windows", so stdout may not exist.
+/// Preserve redirected pipes/files (GetStdHandle + GetFileType) and only attach
+/// to the parent console when launched interactively with no valid stdout handle.
 #[cfg(windows)]
 fn ensure_console() {
     unsafe {
+        use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
         use windows::Win32::System::Console::{
-            AllocConsole, AttachConsole, ATTACH_PARENT_PROCESS,
+            AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
         };
+        if let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) {
+            if !h.is_invalid() && GetFileType(h) != FILE_TYPE_UNKNOWN {
+                return;
+            }
+        }
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
             let _ = AllocConsole();
         }
@@ -166,6 +174,9 @@ fn seed_state(cli: &CliArgs) -> Arc<Mutex<SharedAppState>> {
     }
     if let Some(bs) = cli.blur_strength {
         s.blur_strength = bs;
+    }
+    if let Some(ref p) = cli.save_frame {
+        s.save_frame_path = Some(p.clone());
     }
     Arc::new(Mutex::new(s))
 }

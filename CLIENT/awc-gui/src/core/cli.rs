@@ -29,6 +29,7 @@ pub struct CliArgs {
     pub vcam: Option<String>,
     pub blur: Option<BlurMode>,
     pub blur_strength: Option<f32>,
+    pub save_frame: Option<String>,
 }
 
 impl CliArgs {
@@ -233,6 +234,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --blur-strength '{v}'"))?;
                 out.blur_strength = Some(clamp_blur_strength(parsed));
             }
+            "--save-frame" => out.save_frame = Some(take_val(flag, inline, &mut idx)?),
             other => return Err(format!("unknown argument: {other}")),
         }
         idx += 1;

@@ -254,17 +254,7 @@ float sample_mask_soft(float2 uv) {
 }
 
 float3 eval_comp_rgb(float2 uv) {
-    float3 fg;
-    if (supersample != 0) {
-        float2 d = float2(invOutW * 0.25, invOutH * 0.25);
-        fg = texFull.SampleLevel(samp, uv + float2(-d.x, -d.y), 0).rgb;
-        fg += texFull.SampleLevel(samp, uv + float2( d.x, -d.y), 0).rgb;
-        fg += texFull.SampleLevel(samp, uv + float2(-d.x,  d.y), 0).rgb;
-        fg += texFull.SampleLevel(samp, uv + float2( d.x,  d.y), 0).rgb;
-        fg *= 0.25;
-    } else {
-        fg = texFull.SampleLevel(samp, uv, 0).rgb;
-    }
+    float3 fg = eval_rgb(uv);
     float3 bg = texBlur.SampleLevel(samp, uv, 0).rgb;
     float alpha = sample_mask_soft(uv);
     float3 blurred = lerp(fg, bg, blurMix);
@@ -323,7 +313,6 @@ struct RgbSurf {
 struct BlurPyramid {
     out_w: u32,
     out_h: u32,
-    full: RgbSurf,
     half: RgbSurf,
     qtr: RgbSurf,
     eighth: RgbSurf,
@@ -777,12 +766,11 @@ impl GpuVideoProcessor {
         if self.blur_pyr.as_ref().map(|p| p.out_w == out_w && p.out_h == out_h).unwrap_or(false) {
             return Ok(());
         }
-        let full = create_rgb_surf(&self.device, out_w, out_h)?;
         let half = create_rgb_surf(&self.device, out_w / 2, out_h / 2)?;
         let qtr = create_rgb_surf(&self.device, out_w / 4, out_h / 4)?;
         let eighth = create_rgb_surf(&self.device, out_w / 8, out_h / 8)?;
         let sixteenth = create_rgb_surf(&self.device, out_w / 16, out_h / 16)?;
-        self.blur_pyr = Some(BlurPyramid { out_w, out_h, full, half, qtr, eighth, sixteenth });
+        self.blur_pyr = Some(BlurPyramid { out_w, out_h, half, qtr, eighth, sixteenth });
         Ok(())
     }
 
@@ -866,15 +854,15 @@ impl GpuVideoProcessor {
                 .Map(&mrt.stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map staging mask BGRA: {e:?}"))?;
             let w_usize = mask_w as usize;
+            let src_row_bytes = w_usize * 4;
             for row in 0..mask_h as usize {
                 let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let mut d_idx = row * w_usize * 3;
-                for col in 0..w_usize {
-                    let s_off = col * 4;
-                    out_bgr[d_idx] = *s_ptr.add(s_off);
-                    out_bgr[d_idx + 1] = *s_ptr.add(s_off + 1);
-                    out_bgr[d_idx + 2] = *s_ptr.add(s_off + 2);
-                    d_idx += 3;
+                let s_row = std::slice::from_raw_parts(s_ptr, src_row_bytes);
+                let d_row = &mut out_bgr[row * w_usize * 3..(row + 1) * w_usize * 3];
+                for (px, dst) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(3)) {
+                    dst[0] = px[0];
+                    dst[1] = px[1];
+                    dst[2] = px[2];
                 }
             }
             self.ctx.Unmap(&mrt.stg, 0);
@@ -959,15 +947,16 @@ impl GpuVideoProcessor {
                 let blur_offset = 0.5 + blur_strength * 1.75;
                 let blur_mix = (blur_strength * 4.0).clamp(0.0, 1.0);
 
-                // Render upright color-normalized full-res RGB scratch.
+                // Start the Dual-Kawase pyramid directly at half-res (saves 33 MB VRAM
+                // and ~100 MB/frame of full-res RGBA8 scratch bandwidth at 4K30).
                 let p_full = ShaderParams {
                     rot_code: rotation_code(rot_deg),
                     full_range: color.full_range as u32,
                     kr,
                     kb,
-                    inv_out_w: 1.0 / out_w as f32,
-                    inv_out_h: 1.0 / out_h as f32,
-                    supersample: ss_nv12,
+                    inv_out_w: 1.0 / pyr.half.w as f32,
+                    inv_out_h: 1.0 / pyr.half.h as f32,
+                    supersample: 1,
                     blur_offset,
                     inv_mask_w: 1.0 / mw as f32,
                     inv_mask_h: 1.0 / mh as f32,
@@ -979,18 +968,18 @@ impl GpuVideoProcessor {
                 let srvs_yuv = [Some(src.srv_y.clone()), Some(src.srv_uv.clone())];
                 self.ctx.PSSetShaderResources(0, Some(&srvs_yuv));
                 self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                    Width: pyr.full.w as f32,
-                    Height: pyr.full.h as f32,
+                    Width: pyr.half.w as f32,
+                    Height: pyr.half.h as f32,
                     MaxDepth: 1.0,
                     ..Default::default()
                 }]));
-                self.ctx.OMSetRenderTargets(Some(&[Some(pyr.full.rtv.clone())]), None);
+                self.ctx.OMSetRenderTargets(Some(&[Some(pyr.half.rtv.clone())]), None);
                 self.ctx.PSSetShader(&self.ps_src_rgb, None);
                 self.ctx.Draw(3, 0);
                 self.ctx.OMSetRenderTargets(None, None);
                 self.unbind_srvs();
 
-                // Dual-Kawase downsample chain: full -> half -> qtr -> 8th -> 16th.
+                // Dual-Kawase downsample chain: half -> qtr -> 8th -> 16th.
                 let run_down = |inp: &RgbSurf, outp: &RgbSurf| {
                     let p = ShaderParams {
                         inv_out_w: 1.0 / inp.w as f32,
@@ -1012,7 +1001,6 @@ impl GpuVideoProcessor {
                     self.ctx.OMSetRenderTargets(None, None);
                     self.unbind_srvs();
                 };
-                run_down(&pyr.full, &pyr.half);
                 run_down(&pyr.half, &pyr.qtr);
                 run_down(&pyr.qtr, &pyr.eighth);
                 run_down(&pyr.eighth, &pyr.sixteenth);
@@ -1043,18 +1031,20 @@ impl GpuVideoProcessor {
                 run_up(&pyr.eighth, &pyr.qtr);
                 run_up(&pyr.qtr, &pyr.half);
 
-                // Composite sharp foreground vs Dual-Kawase bokeh background.
+                // Composite sharp foreground (direct from NV12 Y/UV) vs half-res bokeh background.
                 let comp_srvs = [
+                    Some(src.srv_y.clone()),
+                    Some(src.srv_uv.clone()),
                     None,
-                    None,
-                    Some(pyr.full.srv.clone()),
                     Some(pyr.half.srv.clone()),
                     Some(mtex.srv.clone()),
                 ];
                 self.ctx.PSSetShaderResources(0, Some(&comp_srvs));
 
                 let p_comp_nv12 = ShaderParams {
-                    supersample: 0,
+                    inv_out_w: 1.0 / out_w as f32,
+                    inv_out_h: 1.0 / out_h as f32,
+                    supersample: ss_nv12,
                     ..p_full
                 };
                 self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p_comp_nv12 as *const _ as *const c_void, 0, 0);
@@ -1180,20 +1170,33 @@ impl GpuVideoProcessor {
             self.ctx
                 .Map(&dst.stg_y, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map staging Y: {e:?}"))?;
-            for row in 0..out_h as usize {
-                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let d_off = row * out_w as usize;
-                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+            if mapped.RowPitch as usize == out_w as usize {
+                ptr::copy_nonoverlapping(mapped.pData as *const u8, out_nv12.as_mut_ptr(), out_y_bytes);
+            } else {
+                for row in 0..out_h as usize {
+                    let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                    let d_off = row * out_w as usize;
+                    ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+                }
             }
             self.ctx.Unmap(&dst.stg_y, 0);
 
             self.ctx
                 .Map(&dst.stg_uv, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map staging UV: {e:?}"))?;
-            for row in 0..(out_h / 2) as usize {
-                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let d_off = out_y_bytes + row * out_w as usize;
-                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+            let uv_bytes = out_y_bytes / 2;
+            if mapped.RowPitch as usize == out_w as usize {
+                ptr::copy_nonoverlapping(
+                    mapped.pData as *const u8,
+                    out_nv12.as_mut_ptr().add(out_y_bytes),
+                    uv_bytes,
+                );
+            } else {
+                for row in 0..(out_h / 2) as usize {
+                    let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                    let d_off = out_y_bytes + row * out_w as usize;
+                    ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+                }
             }
             self.ctx.Unmap(&dst.stg_uv, 0);
 
@@ -1207,10 +1210,14 @@ impl GpuVideoProcessor {
                     .Map(&prt.stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| format!("Map staging RGBA: {e:?}"))?;
                 let row_bytes = (prev_w * 4) as usize;
-                for row in 0..prev_h as usize {
-                    let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                    let d_off = row * row_bytes;
-                    ptr::copy_nonoverlapping(s_ptr, out_rgba.as_mut_ptr().add(d_off), row_bytes);
+                if mapped.RowPitch as usize == row_bytes {
+                    ptr::copy_nonoverlapping(mapped.pData as *const u8, out_rgba.as_mut_ptr(), rgba_len);
+                } else {
+                    for row in 0..prev_h as usize {
+                        let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                        let d_off = row * row_bytes;
+                        ptr::copy_nonoverlapping(s_ptr, out_rgba.as_mut_ptr().add(d_off), row_bytes);
+                    }
                 }
                 self.ctx.Unmap(&prt.stg, 0);
             }
