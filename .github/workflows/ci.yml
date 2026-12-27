@@ -83,7 +83,12 @@ jobs:
         shell: cmd
         run: |
           cd CLIENT\awc-vcam
-          cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /DEF:awc_mf_vcam.def /Fe:awc_mf_vcam.dll /link mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
+          cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
+          dumpbin /EXPORTS awc_mf_vcam.dll
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllGetClassObject" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllCanUnloadNow" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllRegisterServer" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllUnregisterServer" >nul || exit /b 1
 
       - name: Upload awc_mf_vcam.dll + install-vcam.ps1
         uses: actions/upload-artifact@v4
