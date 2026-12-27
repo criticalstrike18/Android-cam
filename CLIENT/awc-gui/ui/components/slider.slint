@@ -1,0 +1,88 @@
+// Precision filled-track slider matching Sotto's dark zinc aesthetic.
+import { Theme } from "theme.slint";
+
+export component AwcSlider inherits VerticalLayout {
+    in property <string> label: "";
+    in property <string> value-text: "";
+    in-out property <float> value: 0.0;
+    in property <float> min-value: 0.0;
+    in property <float> max-value: 1.0;
+    in property <bool> disabled: false;
+
+    callback changed(float);
+
+    spacing: Theme.space-6;
+    opacity: root.disabled ? 0.45 : 1.0;
+
+    property <float> span: max(0.0001, root.max-value - root.min-value);
+    property <float> ratio: clamp((root.value - root.min-value) / root.span, 0.0, 1.0);
+
+    HorizontalLayout {
+        alignment: space-between;
+        Text {
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: Theme.type-body.size;
+            font-weight: 500;
+            color: Theme.ink-alt;
+        }
+        Text {
+            text: root.value-text;
+            font-family: Theme.font-mono;
+            font-size: Theme.type-meta.size;
+            font-weight: 600;
+            color: Theme.accent;
+        }
+    }
+
+    track-host := Rectangle {
+        height: 22px;
+        background: transparent;
+
+        rail := Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 100%;
+            height: 4px;
+            border-radius: Theme.radius-pill;
+            background: Theme.zinc-800;
+
+            fill := Rectangle {
+                x: 0px;
+                y: 0px;
+                height: 100%;
+                width: parent.width * root.ratio;
+                border-radius: Theme.radius-pill;
+                background: touch.has-hover ? Theme.accent-soft : Theme.accent;
+            }
+        }
+
+        thumb := Rectangle {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            x: (parent.width - self.width) * root.ratio;
+            border-radius: Theme.radius-pill;
+            background: Theme.ink-primary;
+            border-width: 2px;
+            border-color: Theme.accent-deep;
+            drop-shadow-blur: 3px;
+            drop-shadow-color: #00000066;
+        }
+
+        touch := TouchArea {
+            mouse-cursor: root.disabled ? default : pointer;
+            pointer-event(ev) => {
+                if (!root.disabled && parent.width > 1px && ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    root.value = root.min-value + clamp(self.mouse-x / parent.width, 0.0, 1.0) * root.span;
+                    root.changed(root.value);
+                }
+            }
+            moved => {
+                if (!root.disabled && parent.width > 1px && self.pressed) {
+                    root.value = root.min-value + clamp(self.mouse-x / parent.width, 0.0, 1.0) * root.span;
+                    root.changed(root.value);
+                }
+            }
+        }
+    }
+}

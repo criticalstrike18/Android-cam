@@ -1,0 +1,79 @@
+// Clean action button & segmented option pill matching Sotto's zinc styling.
+import { Theme } from "theme.slint";
+
+export component ActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> disabled: false;
+
+    callback clicked();
+
+    height: 32px;
+    border-radius: Theme.radius-md;
+    background: root.primary
+        ? (touch.pressed ? Theme.accent-deep : (touch.has-hover ? Theme.accent-soft : Theme.accent))
+        : (touch.pressed ? Theme.zinc-700 : (touch.has-hover ? Theme.zinc-800 : Theme.sunken-bg));
+    border-width: 1px;
+    border-color: root.primary ? Theme.accent-deep : (touch.has-hover ? Theme.line-strong : Theme.line);
+    opacity: root.disabled ? 0.5 : 1.0;
+    animate background, border-color { duration: Theme.motion-snappy; }
+
+    HorizontalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: Theme.type-label.size;
+            font-weight: 600;
+            color: root.primary ? Theme.ink-inverse : Theme.ink-primary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component SegOption inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> selected: false;
+    in property <bool> mono: false;
+
+    callback clicked();
+
+    height: 30px;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-md;
+    background: root.selected
+        ? Theme.selected-bg
+        : (touch.has-hover ? Theme.row-hover-bg : Theme.sunken-bg);
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.line;
+    animate background, border-color { duration: Theme.motion-snappy; }
+
+    Text {
+        text: root.label;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        font-size: Theme.type-caption.size;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected ? Theme.ink-primary : Theme.ink-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

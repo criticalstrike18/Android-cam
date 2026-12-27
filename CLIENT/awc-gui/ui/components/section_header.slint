@@ -1,0 +1,26 @@
+// Monospace eyebrow header adapted from Sotto's SectionHeader.
+import { Theme } from "theme.slint";
+
+export component SectionHeader inherits VerticalLayout {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+
+    spacing: Theme.space-2;
+
+    Text {
+        text: root.title;
+        font-size: Theme.type-eyebrow.size;
+        font-weight: Theme.type-eyebrow.weight;
+        font-family: Theme.font-mono;
+        color: Theme.ink-secondary;
+        letter-spacing: 0.7px;
+    }
+
+    if root.subtitle != "" : Text {
+        text: root.subtitle;
+        font-size: Theme.type-caption.size;
+        font-weight: 400;
+        font-family: Theme.font-sans;
+        color: Theme.ink-muted;
+    }
+}

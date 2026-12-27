@@ -3,8 +3,8 @@
 mod core;
 mod network;
 mod platform;
+mod slint_ui;
 mod stream;
-mod ui;
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,15 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-
 use crate::core::cli::{parse_cli_args, CliArgs};
 use crate::core::config::{DEFAULT_PHONE_IP, HTTP_PORT};
 use crate::core::state::SharedAppState;
 use crate::network::sync_worker;
 use crate::platform::adb::run_adb_forward;
 use crate::stream::stream_worker;
-use crate::ui::AwcApp;
 
 const CLI_USAGE: &str = "\
 AWC Desktop Client
@@ -186,7 +183,7 @@ fn seed_state(cli: &CliArgs) -> Arc<Mutex<SharedAppState>> {
     Arc::new(Mutex::new(s))
 }
 
-fn run_headless(cli: &CliArgs) -> eframe::Result<()> {
+fn run_headless(cli: &CliArgs) {
     let (phone_ip, _wifi_ip, mode) = resolve_endpoint(cli);
     ensure_usb_forward(&mode, &phone_ip);
     if cli.has_phone_settings() {
@@ -286,13 +283,11 @@ fn run_headless(cli: &CliArgs) -> eframe::Result<()> {
         frames_counter.load(Ordering::SeqCst),
         preview_frames,
     );
-    Ok(())
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let is_cli = args.len() > 1;
-    if is_cli {
+    if args.len() > 1 {
         ensure_console();
     }
 
@@ -306,7 +301,7 @@ fn main() -> eframe::Result<()> {
 
     if cli.help {
         println!("{CLI_USAGE}");
-        return Ok(());
+        return;
     }
 
     if cli.status || cli.set_only {
@@ -325,8 +320,11 @@ fn main() -> eframe::Result<()> {
         }
         match query_phone_status_http(&phone_ip) {
             Ok(val) => {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()));
-                return Ok(());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return;
             }
             Err(e) => {
                 eprintln!("[CLI] {e}");
@@ -336,7 +334,8 @@ fn main() -> eframe::Result<()> {
     }
 
     if cli.headless {
-        return run_headless(&cli);
+        run_headless(&cli);
+        return;
     }
 
     let (phone_ip, _wifi_ip, mode) = resolve_endpoint(&cli);
@@ -345,53 +344,32 @@ fn main() -> eframe::Result<()> {
         let _ = apply_phone_settings_http(&phone_ip, &cli);
     }
 
-    println!("=== Starting AWC Desktop Client (Pure Native Rust) ===");
+    println!("=== Starting AWC Desktop Client (Rust + Slint) ===");
     let state = seed_state(&cli);
     let running = Arc::new(AtomicBool::new(true));
     let frames_counter = Arc::new(AtomicU64::new(0));
 
-    // Bounded channel (capacity 1) for lock-free UI texture decoupling
     let (preview_tx, preview_rx) = sync_channel(1);
 
-    {
+    let stream_handle = {
         let s = state.clone();
         let r = running.clone();
         let fc = frames_counter.clone();
-        thread::spawn(move || {
-            stream_worker(s, r, fc, preview_tx);
-        });
-    }
-
-    {
+        thread::spawn(move || stream_worker(s, r, fc, preview_tx))
+    };
+    let sync_handle = {
         let s = state.clone();
         let r = running.clone();
-        thread::spawn(move || {
-            sync_worker(s, r);
-        });
+        thread::spawn(move || sync_worker(s, r))
+    };
+
+    let res = slint_ui::run_gui(state, preview_rx);
+    running.store(false, Ordering::SeqCst);
+    let _ = stream_handle.join();
+    let _ = sync_handle.join();
+    if let Err(e) = res {
+        eprintln!("=== AWC Desktop Client exited with error: {e} ===");
+        std::process::exit(1);
     }
-
-    let app_icon = egui::IconData {
-        rgba: include_bytes!("../assets/awc_icon_64.rgba").to_vec(),
-        width: 64,
-        height: 64,
-    };
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_icon(Arc::new(app_icon))
-            .with_title("AWC Desktop - Android Webcam Client"),
-        ..Default::default()
-    };
-
-    let r_cleanup = running.clone();
-    let res = eframe::run_native(
-        "AWC Desktop Client",
-        native_options,
-        Box::new(|_cc| Ok(Box::new(AwcApp::new(state, preview_rx)))),
-    );
-
-    r_cleanup.store(false, Ordering::SeqCst);
-    println!("=== AWC Desktop Client exiting: {:?} ===", res);
-    res
+    println!("=== AWC Desktop Client exited cleanly ===");
 }

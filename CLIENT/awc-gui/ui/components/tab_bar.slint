@@ -1,0 +1,53 @@
+// Segmented capsule tab bar adapted from Sotto's TabBar.
+import { Theme } from "theme.slint";
+
+export component TabBar inherits Rectangle {
+    in property <[string]> labels: ["Stream", "Camera", "Effects"];
+    in-out property <int> active-tab: 0;
+
+    callback select-tab(int);
+
+    height: 36px;
+    background: Theme.chrome-bg;
+    border-radius: Theme.radius-pill;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    HorizontalLayout {
+        padding: Theme.space-2;
+        spacing: Theme.space-2;
+
+        for label[i] in root.labels : Rectangle {
+            horizontal-stretch: 1;
+            background: root.active-tab == i ? Theme.line : (tab-touch.has-hover ? Theme.row-hover-bg : transparent);
+            border-radius: Theme.radius-pill;
+            animate background { duration: Theme.motion-snappy; }
+
+            if root.active-tab == i : Rectangle {
+                y: 1px;
+                x: 10px;
+                width: parent.width - 20px;
+                height: 1px;
+                background: Theme.white;
+                opacity: 0.08;
+            }
+
+            Text {
+                text: label;
+                font-family: Theme.font-sans;
+                font-size: Theme.type-label.size;
+                font-weight: root.active-tab == i ? 600 : 500;
+                color: root.active-tab == i ? Theme.ink-primary : Theme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            tab-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.select-tab(i);
+                }
+            }
+        }
+    }
+}

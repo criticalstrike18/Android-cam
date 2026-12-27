@@ -1,0 +1,36 @@
+// Compact 26px telemetry pill adapted from Sotto's StatChip (no pulsing dots).
+import { Theme } from "theme.slint";
+
+export component StatChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <bool> mono: false;
+    in property <bool> accent-style: false;
+
+    height: 26px;
+    border-radius: Theme.radius-pill;
+    background: root.active
+        ? (root.accent-style ? Theme.selected-bg : Theme.success-bg)
+        : Theme.chrome-bg;
+    border-width: 1px;
+    border-color: root.active
+        ? (root.accent-style ? Theme.accent-deep : Theme.success-line)
+        : Theme.line;
+
+    HorizontalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+            font-size: Theme.type-caption.size;
+            font-weight: root.active ? 600 : 500;
+            color: root.active
+                ? (root.accent-style ? Theme.accent : Theme.success)
+                : Theme.ink-muted;
+            vertical-alignment: center;
+        }
+    }
+}

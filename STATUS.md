@@ -3,7 +3,7 @@
 Last updated: 2026-10-02 (Phase 1+2 transport racing, UI polish part 2, release re-verified)
 Test device: Galaxy M51 (SM-M515F, Snapdragon 730G), LineageOS 23.0 Unofficial (2025-12-25 build).
 Host connection: ADB over USB (forwards `tcp:8080` HTTP control, `tcp:8554` RTSP, USB-pinned via
-`adb -s`) + Wi-Fi ADB (`192.168.29.140:5555`, phone DHCP — may change) + root via `su -c` (Magisk).
+`adb -s`) + Wi-Fi ADB (`<PHONE_IP>:5555`, phone DHCP — may change) + root via `su -c` (Magisk).
 Both transports stay attached simultaneously. Phone currently foreground at 1080p30 h264.
 
 ## 0. Product direction (agreed 2026-10-01)
@@ -42,7 +42,7 @@ Both transports stay attached simultaneously. Phone currently foreground at 1080
 - **ADB forwards are USB-pinned.** `run_adb_forward()` uses `adb -s <usb-serial>` so USB + Wi-Fi
   transports can stay attached at once (bare `adb forward` fails then with "more than one
   device" and the client sat offline while the phone streamed). Verified: forwards created as
-  `RZ8N90DNVXW tcp:8080/8554`, 567 vcam frames @ 30 fps over USB.
+  `<DEVICE_SERIAL> tcp:8080/8554`, 567 vcam frames @ 30 fps over USB.
 - APK currently installed on the phone = **current debug build** (StreamService + back-cam
   1440p force-enable included, installed over Wi-Fi ADB).
 - **Transport-switch racing works (Phase 1+2, desktop, uncommitted at write time).**
@@ -101,7 +101,7 @@ omit 2560x1440, so 2K was never offered. The enum already had `P1440`; it is now
 for the back camera (same treatment 4K had). Encode size verified from SPS bits in the RTSP
 handshake (2560 wide; Samsung writes a loose `level_idc: 10` tag, decoders don't care). Verified
 over Wi-Fi: 70 + 67 frames stable. New `tests/test_live_wifi.rs` oracle (phone_ip =
-`192.168.29.140`) kept for all future Wi-Fi tests.
+`<PHONE_IP>`) kept for all future Wi-Fi tests.
 
 ### USB-pinned ADB forwards + headless CLI (desktop)
 
@@ -232,7 +232,7 @@ more data" — which is why HEVC looked mysteriously broken. H.264 surfaced erro
    sessions; timing-sensitive tests flake because of it (`test_codec_switch_lag` decoded 10/20).
    Note the client's own >800 ms stall watchdog now fires on these and forces a reconnect — worth
    confirming that is the intended behaviour and not a reconnect storm.
-5. **Mystery Wi-Fi peer (P2).** Something on `192.168.29.x` sent `resolution 1920x1080` twice and
+5. **Mystery Wi-Fi peer (P2).** Something on the local LAN sent `resolution 1920x1080` twice and
    fights test settings. **Identify and kill it before trusting any further automated run** — it
    may already have invalidated some of §5.
 6. **Command coalescing (P2).** `pending_command` is a single slot: dragging the zoom or exposure
@@ -313,7 +313,7 @@ offload path is proven and available.
 adb forward tcp:8080 tcp:8080 && adb forward tcp:8554 tcp:8554   # re-add after reboot
 adb shell su -c 'kill $(pidof cameraserver)'                    # no-reboot camera reset
 curl "http://127.0.0.1:8080/control?camera=back&resolution_str=1280x720&video_codec=h264&fps=15"
-# Wi-Fi equivalents use http://192.168.29.140:8080 (phone DHCP — re-check with `adb shell ip route`)
+# Wi-Fi equivalents use http://<PHONE_IP>:8080 (phone DHCP — re-check with `adb shell ip route`)
 
 cargo test                       # unit tests only, no phone required
 cargo test --test test_mf_roundtrip                                # known-failing, see §3.2
@@ -323,12 +323,12 @@ cargo test -- --ignored --nocapture                                # ALL live te
 cargo test --test test_fps_probe -- --ignored --nocapture --test-threads=1  # wire fps + HEVC check
 cargo test --test test_mf_matrix -- --ignored --nocapture                   # SW perf matrix (~3 min)
 cargo test --test test_mf_pipe -- --nocapture                              # MF processor checks
-cargo test --test test_live_wifi -- --ignored --nocapture                  # Wi-Fi oracle (phone on 192.168.29.140)
+cargo test --test test_live_wifi -- --ignored --nocapture                  # Wi-Fi oracle (set AWC_WIFI_IP)
 cargo test --test test_transport_switch -- --ignored --nocapture           # USB→WiFi→USB race gate (both transports live, phone foreground)
 MF_ENABLE_HW=1 cargo test --test test_mf_debug -- --ignored --nocapture      # MF experiment (silent)
 
 # Headless desktop client (no GUI window):
-.\target\release\awc-gui.exe --headless --phone-ip 192.168.29.140   # Wi-Fi, unplugged
+.\target\release\awc-gui.exe --headless --phone-ip <PHONE_IP>   # Wi-Fi, unplugged
 .\target\release\awc-gui.exe --headless                             # USB (127.0.0.1 via forwards)
 ```
 

@@ -1,5 +1,5 @@
 //! WiFi oracle: same 4s decode check as test_live_4k but over WiFi (no ADB forwards).
-//! Phone must be on WiFi ADB at 192.168.29.140 with AWA streaming.
+//! Phone must be on WiFi ADB (set `AWC_WIFI_IP`, defaults to 192.168.1.100) with AWA streaming.
 //! Run with: cargo test --test test_live_wifi -- --ignored --nocapture
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -9,18 +9,21 @@ use std::time::{Duration, Instant};
 use awc_gui::core::state::SharedAppState;
 use awc_gui::stream::stream_worker;
 
-const WIFI_IP: &str = "192.168.29.140";
+fn wifi_ip() -> String {
+    std::env::var("AWC_WIFI_IP").unwrap_or_else(|_| "192.168.1.100".to_string())
+}
 
 #[test]
-#[ignore = "requires phone on WiFi (192.168.29.140) with AWA streaming"]
+#[ignore = "requires phone on WiFi (set AWC_WIFI_IP) with AWA streaming"]
 fn test_live_wifi_streaming_realtime() {
+    let ip = wifi_ip();
     println!("\n==========================================================================");
-    println!("  TESTING LIVE STREAMING OVER WIFI ({WIFI_IP})");
+    println!("  TESTING LIVE STREAMING OVER WIFI ({ip})");
     println!("==========================================================================\n");
 
     let state = Arc::new(Mutex::new(SharedAppState {
         connected: true,
-        phone_ip: WIFI_IP.to_string(),
+        phone_ip: ip,
         ..Default::default()
     }));
     let running = Arc::new(AtomicBool::new(true));

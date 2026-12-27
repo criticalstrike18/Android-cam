@@ -1,0 +1,700 @@
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-Medium.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
+import "fonts/PlayfairDisplay.ttf";
+
+import { Theme } from "components/theme.slint";
+import { AwcSwitch } from "components/switch.slint";
+import { SectionHeader } from "components/section_header.slint";
+import { TabBar } from "components/tab_bar.slint";
+import { StatChip } from "components/stat_chip.slint";
+import { AwcSlider } from "components/slider.slint";
+import { ActionButton, SegOption } from "components/action_button.slint";
+
+export component AwcWindow inherits Window {
+    title: "AWC Desktop — Android Webcam Client";
+    icon: @image-url("assets/awc_logo.png");
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 860px;
+    min-height: 540px;
+    background: Theme.canvas-bg;
+
+    // --- Live Preview & Status ---
+    in-out property <image> preview-frame;
+    in-out property <bool> has-frame: false;
+    in-out property <bool> connected: false;
+    in-out property <bool> vcam-active: false;
+    in-out property <string> vcam-label: "Standby";
+    in-out property <string> fps-label: "Offline";
+    in-out property <string> stage-label: "idle";
+    in-out property <string> telemetry-pill: "";
+    in-out property <string> status-msg: "Ready (USB Mode)";
+    in-out property <int> active-tab: 0;
+
+    // --- Connection ---
+    in-out property <string> connection-mode: "usb";
+    in-out property <string> phone-ip: "127.0.0.1";
+    in-out property <string> wifi-ip: "192.168.1.100";
+    in-out property <bool> auto-failover: true;
+    in-out property <string> vcam-backend: "auto";
+    in-out property <int> idle-timeout-secs: 600;
+
+    // --- Camera ---
+    in-out property <string> camera-side: "back";
+    in-out property <string> video-codec: "h265";
+    in-out property <string> resolution: "1280x720";
+    in-out property <string> rotation: "auto";
+    in-out property <float> zoom: 1.0;
+    in-out property <float> zoom-min: 1.0;
+    in-out property <float> zoom-max: 8.0;
+    in-out property <string> zoom-text: "1.0×";
+    in-out property <float> exposure: 0.0;
+    in-out property <float> exposure-min: -20.0;
+    in-out property <float> exposure-max: 20.0;
+    in-out property <string> exposure-text: "0";
+    in-out property <bool> flash-enabled: false;
+    in-out property <bool> has-flash: true;
+
+    // --- Effects ---
+    in-out property <string> blur-mode: "off";
+    in-out property <float> blur-strength: 0.65;
+    in-out property <string> blur-strength-text: "65%";
+    in-out property <string> pipeline-decode: "NVDEC + CUDA-D3D11";
+    in-out property <string> pipeline-blur: "Off";
+
+    // --- Callbacks ---
+    callback mode-selected(string);
+    callback connect-clicked(string);
+    callback wifi-ip-edited(string);
+    callback forward-adb-clicked();
+    callback auto-failover-toggled(bool);
+    callback vcam-selected(string);
+    callback idle-timeout-selected(int);
+    callback camera-selected(string);
+    callback codec-selected(string);
+    callback resolution-selected(string);
+    callback rotation-selected(string);
+    callback zoom-changed(float);
+    callback exposure-changed(float);
+    callback flash-toggled(bool);
+    callback blur-mode-selected(string);
+    callback blur-strength-changed(float);
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top studio header bar (Sotto chrome aesthetic)
+        Rectangle {
+            height: 54px;
+            background: Theme.chrome-bg;
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space-16;
+                padding-right: Theme.space-16;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("assets/awc_logo.png");
+                            width: 24px;
+                            height: 24px;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: "AWC";
+                        font-family: Theme.font-serif;
+                        font-size: Theme.type-hero.size;
+                        font-weight: 700;
+                        color: Theme.ink-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Desktop";
+                        font-family: Theme.font-sans;
+                        font-size: Theme.type-title.size;
+                        font-weight: 500;
+                        color: Theme.ink-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "v1.2.0";
+                        font-family: Theme.font-mono;
+                        font-size: Theme.type-meta.size;
+                        color: Theme.ink-faint;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    alignment: end;
+
+                    VerticalLayout {
+                        alignment: center;
+                        StatChip {
+                            label: root.connected ? "Phone Connected" : "Phone Offline";
+                            active: root.connected;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        StatChip {
+                            label: root.vcam-label;
+                            active: root.vcam-active;
+                            accent-style: true;
+                        }
+                    }
+
+                    if root.connected : VerticalLayout {
+                        alignment: center;
+                        StatChip {
+                            label: root.fps-label;
+                            active: root.stage-label == "live";
+                            mono: true;
+                            accent-style: true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main workspace split: fluid stage + fixed 348px tabbed control rail
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Video preview stage
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.canvas-bg;
+
+                viewport := Rectangle {
+                    x: Theme.space-16;
+                    y: Theme.space-16;
+                    width: parent.width - Theme.space-16 * 2;
+                    height: parent.height - Theme.space-16 * 2;
+                    border-radius: Theme.radius-xl;
+                    background: Theme.stage-bg;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+
+                    if root.has-frame : Image {
+                        source: root.preview-frame;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: contain;
+                    }
+
+                    if !root.has-frame : VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.space-12;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("assets/awc_logo.png");
+                                width: 56px;
+                                height: 56px;
+                                opacity: 0.72;
+                                image-fit: contain;
+                            }
+                        }
+
+                        Text {
+                            text: root.connected ? ("Stream " + root.stage-label + "...") : "Waiting for phone stream";
+                            font-family: Theme.font-sans;
+                            font-size: Theme.type-title.size;
+                            font-weight: 600;
+                            color: Theme.ink-primary;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: root.connected ? "Locking live-edge keyframe" : "Connect via USB (ADB) or 5 GHz Wi-Fi in the Stream tab";
+                            font-family: Theme.font-sans;
+                            font-size: Theme.type-caption.size;
+                            color: Theme.ink-muted;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if root.has-frame && root.telemetry-pill != "" : Rectangle {
+                        x: Theme.space-12;
+                        y: parent.height - self.height - Theme.space-12;
+                        height: 26px;
+                        width: pill-txt.preferred-width + Theme.space-24;
+                        border-radius: Theme.radius-pill;
+                        background: #09090bcc;
+                        border-width: 1px;
+                        border-color: Theme.line;
+
+                        pill-txt := Text {
+                            x: Theme.space-12;
+                            text: root.telemetry-pill;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.type-meta.size;
+                            color: Theme.ink-alt;
+                            vertical-alignment: center;
+                            height: 100%;
+                        }
+                    }
+                }
+            }
+
+            // Right-hand control sidebar (Sotto tabbed inspector)
+            Rectangle {
+                width: 348px;
+                background: Theme.card-bg;
+
+                Rectangle {
+                    x: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: Theme.line;
+                }
+
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-16;
+
+                    TabBar {
+                        labels: ["Stream", "Camera", "Effects"];
+                        active-tab: root.active-tab;
+                        select-tab(idx) => {
+                            root.active-tab = idx;
+                        }
+                    }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        viewport-height: content-col.preferred-height;
+
+                        content-col := VerticalLayout {
+                            width: parent.width;
+                            spacing: Theme.space-16;
+
+                            // ---------------- STREAM TAB ----------------
+                            if root.active-tab == 0 : VerticalLayout {
+                                spacing: Theme.space-16;
+
+                                SectionHeader {
+                                    title: "CONNECTION";
+                                    subtitle: "Transport and ADB bridge";
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "USB (ADB)";
+                                        selected: root.connection-mode == "usb";
+                                        clicked => { root.mode-selected("usb"); }
+                                    }
+                                    SegOption {
+                                        label: "Wi-Fi";
+                                        selected: root.connection-mode == "wifi";
+                                        clicked => { root.mode-selected("wifi"); }
+                                    }
+                                }
+
+                                if root.connection-mode == "usb" : ActionButton {
+                                    label: "Forward ADB Ports";
+                                    primary: true;
+                                    clicked => { root.forward-adb-clicked(); }
+                                }
+
+                                if root.connection-mode == "wifi" : VerticalLayout {
+                                    spacing: Theme.space-8;
+                                    Text {
+                                        text: "Phone IP Address";
+                                        font-family: Theme.font-sans;
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Theme.space-8;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 32px;
+                                            border-radius: Theme.radius-md;
+                                            background: Theme.input-bg;
+                                            border-width: 1px;
+                                            border-color: ip-input.has-focus ? Theme.accent : Theme.line;
+                                            HorizontalLayout {
+                                                padding-left: Theme.space-8;
+                                                padding-right: Theme.space-8;
+                                                ip-input := TextInput {
+                                                    text <=> root.phone-ip;
+                                                    single-line: true;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: Theme.type-label.size;
+                                                    color: Theme.ink-primary;
+                                                    vertical-alignment: center;
+                                                    accepted => { root.connect-clicked(self.text); }
+                                                }
+                                            }
+                                        }
+                                        ActionButton {
+                                            label: "Connect";
+                                            primary: true;
+                                            clicked => { root.connect-clicked(root.phone-ip); }
+                                        }
+                                    }
+                                }
+
+                                AwcSwitch {
+                                    label: "Auto Wi-Fi failover";
+                                    checked: root.auto-failover;
+                                    toggled(v) => { root.auto-failover-toggled(v); }
+                                }
+
+                                if root.auto-failover : VerticalLayout {
+                                    spacing: Theme.space-6;
+                                    Text {
+                                        text: "Fallback Wi-Fi IP";
+                                        font-family: Theme.font-sans;
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                    }
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.input-bg;
+                                        border-width: 1px;
+                                        border-color: w-input.has-focus ? Theme.accent : Theme.line;
+                                        HorizontalLayout {
+                                            padding-left: Theme.space-8;
+                                            padding-right: Theme.space-8;
+                                            w-input := TextInput {
+                                                text <=> root.wifi-ip;
+                                                single-line: true;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.type-label.size;
+                                                color: Theme.ink-alt;
+                                                vertical-alignment: center;
+                                                edited => { root.wifi-ip-edited(self.text); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.status-msg;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.type-meta.size;
+                                    color: Theme.ink-muted;
+                                    wrap: word-wrap;
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                SectionHeader {
+                                    title: "VIRTUAL CAMERA";
+                                    subtitle: "System-wide Windows camera device";
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "Auto";
+                                        selected: root.vcam-backend == "auto";
+                                        clicked => { root.vcam-selected("auto"); }
+                                    }
+                                    SegOption {
+                                        label: "AWC";
+                                        selected: root.vcam-backend == "mf";
+                                        clicked => { root.vcam-selected("mf"); }
+                                    }
+                                    SegOption {
+                                        label: "OBS";
+                                        selected: root.vcam-backend == "obs";
+                                        clicked => { root.vcam-selected("obs"); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                SectionHeader {
+                                    title: "IDLE CAMERA SLEEP";
+                                    subtitle: "Releases phone Camera2 when no app uses AWC Camera";
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "10 min";
+                                        selected: root.idle-timeout-secs == 600;
+                                        clicked => { root.idle-timeout-selected(600); }
+                                    }
+                                    SegOption {
+                                        label: "30 min";
+                                        selected: root.idle-timeout-secs == 1800;
+                                        clicked => { root.idle-timeout-selected(1800); }
+                                    }
+                                    SegOption {
+                                        label: "Always On";
+                                        selected: root.idle-timeout-secs == 0;
+                                        clicked => { root.idle-timeout-selected(0); }
+                                    }
+                                }
+                            }
+
+                            // ---------------- CAMERA TAB ----------------
+                            if root.active-tab == 1 : VerticalLayout {
+                                spacing: Theme.space-16;
+
+                                SectionHeader {
+                                    title: "SENSOR";
+                                    subtitle: "Lens, codec, resolution, and orientation";
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "Back Lens";
+                                        selected: root.camera-side == "back";
+                                        clicked => { root.camera-selected("back"); }
+                                    }
+                                    SegOption {
+                                        label: "Front Lens";
+                                        selected: root.camera-side == "front";
+                                        clicked => { root.camera-selected("front"); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "H.265 (HEVC)";
+                                        selected: root.video-codec == "h265";
+                                        mono: true;
+                                        clicked => { root.codec-selected("h265"); }
+                                    }
+                                    SegOption {
+                                        label: "H.264 (AVC)";
+                                        selected: root.video-codec == "h264";
+                                        mono: true;
+                                        clicked => { root.codec-selected("h264"); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: Theme.space-6;
+                                    Text {
+                                        text: "Resolution";
+                                        font-family: Theme.font-sans;
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Theme.space-6;
+                                        SegOption {
+                                            label: "4K";
+                                            mono: true;
+                                            selected: root.resolution == "3840x2160";
+                                            clicked => { root.resolution-selected("3840x2160"); }
+                                        }
+                                        SegOption {
+                                            label: "1440p";
+                                            mono: true;
+                                            selected: root.resolution == "2560x1440";
+                                            clicked => { root.resolution-selected("2560x1440"); }
+                                        }
+                                        SegOption {
+                                            label: "1080p";
+                                            mono: true;
+                                            selected: root.resolution == "1920x1080";
+                                            clicked => { root.resolution-selected("1920x1080"); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Theme.space-6;
+                                        SegOption {
+                                            label: "720p";
+                                            mono: true;
+                                            selected: root.resolution == "1280x720";
+                                            clicked => { root.resolution-selected("1280x720"); }
+                                        }
+                                        SegOption {
+                                            label: "480p";
+                                            mono: true;
+                                            selected: root.resolution == "640x480";
+                                            clicked => { root.resolution-selected("640x480"); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: Theme.space-6;
+                                    Text {
+                                        text: "Rotation";
+                                        font-family: Theme.font-sans;
+                                        font-size: Theme.type-caption.size;
+                                        color: Theme.ink-muted;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Theme.space-4;
+                                        SegOption {
+                                            label: "Auto";
+                                            selected: root.rotation == "auto";
+                                            clicked => { root.rotation-selected("auto"); }
+                                        }
+                                        SegOption {
+                                            label: "0°";
+                                            mono: true;
+                                            selected: root.rotation == "0";
+                                            clicked => { root.rotation-selected("0"); }
+                                        }
+                                        SegOption {
+                                            label: "90°";
+                                            mono: true;
+                                            selected: root.rotation == "90";
+                                            clicked => { root.rotation-selected("90"); }
+                                        }
+                                        SegOption {
+                                            label: "180°";
+                                            mono: true;
+                                            selected: root.rotation == "180";
+                                            clicked => { root.rotation-selected("180"); }
+                                        }
+                                        SegOption {
+                                            label: "270°";
+                                            mono: true;
+                                            selected: root.rotation == "270";
+                                            clicked => { root.rotation-selected("270"); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                SectionHeader {
+                                    title: "OPTICS";
+                                    subtitle: "Hardware sensor controls";
+                                }
+
+                                AwcSlider {
+                                    label: "Digital Zoom";
+                                    value-text: root.zoom-text;
+                                    value <=> root.zoom;
+                                    min-value: root.zoom-min;
+                                    max-value: root.zoom-max;
+                                    changed(v) => { root.zoom-changed(v); }
+                                }
+
+                                AwcSlider {
+                                    label: "Exposure";
+                                    value-text: root.exposure-text;
+                                    value <=> root.exposure;
+                                    min-value: root.exposure-min;
+                                    max-value: root.exposure-max;
+                                    changed(v) => { root.exposure-changed(v); }
+                                }
+
+                                AwcSwitch {
+                                    label: "Torch / Flash";
+                                    checked: root.flash-enabled;
+                                    disabled: !root.has-flash;
+                                    toggled(v) => { root.flash-toggled(v); }
+                                }
+                            }
+
+                            // ---------------- EFFECTS TAB ----------------
+                            if root.active-tab == 2 : VerticalLayout {
+                                spacing: Theme.space-16;
+
+                                SectionHeader {
+                                    title: "BACKGROUND BLUR";
+                                    subtitle: "AI matte + half-res Dual-Kawase bokeh";
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    SegOption {
+                                        label: "Off";
+                                        selected: root.blur-mode == "off";
+                                        clicked => { root.blur-mode-selected("off"); }
+                                    }
+                                    SegOption {
+                                        label: "Auto";
+                                        selected: root.blur-mode == "auto";
+                                        clicked => { root.blur-mode-selected("auto"); }
+                                    }
+                                    SegOption {
+                                        label: "NVIDIA";
+                                        selected: root.blur-mode == "nvidia";
+                                        clicked => { root.blur-mode-selected("nvidia"); }
+                                    }
+                                }
+
+                                AwcSlider {
+                                    label: "Bokeh Strength";
+                                    value-text: root.blur-strength-text;
+                                    value <=> root.blur-strength;
+                                    min-value: 0.0;
+                                    max-value: 1.0;
+                                    disabled: root.blur-mode == "off";
+                                    changed(v) => { root.blur-strength-changed(v); }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line; }
+
+                                SectionHeader {
+                                    title: "ACTIVE PIPELINE";
+                                    subtitle: "Hardware acceleration status";
+                                }
+
+                                Rectangle {
+                                    border-radius: Theme.radius-lg;
+                                    background: Theme.sunken-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+
+                                    VerticalLayout {
+                                        padding: Theme.space-12;
+                                        spacing: Theme.space-8;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: "Decoder"; font-family: Theme.font-sans; font-size: Theme.type-caption.size; color: Theme.ink-muted; }
+                                            Text { text: root.pipeline-decode; font-family: Theme.font-mono; font-size: Theme.type-meta.size; color: Theme.ink-alt; }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: "Blur Engine"; font-family: Theme.font-sans; font-size: Theme.type-caption.size; color: Theme.ink-muted; }
+                                            Text { text: root.pipeline-blur; font-family: Theme.font-mono; font-size: Theme.type-meta.size; color: Theme.ink-alt; }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            Text { text: "Virtual Cam"; font-family: Theme.font-sans; font-size: Theme.type-caption.size; color: Theme.ink-muted; }
+                                            Text { text: root.vcam-label; font-family: Theme.font-mono; font-size: Theme.type-meta.size; color: Theme.ink-alt; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,145 @@
+name: Release
+
+# Tag-triggered GitHub Releases (Sotto-style):
+#   git tag v1.2.0 && git push origin v1.2.0
+# Also supports `desktop-v*`, `android-v*`, and manual workflow_dispatch.
+
+on:
+  push:
+    tags: ["v*", "desktop-v*", "android-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  desktop-release:
+    name: Build Release Desktop + VCam Bundle (Windows x64)
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: CLIENT/awc-gui
+
+      - name: Compile awc_mf_vcam.dll
+        shell: cmd
+        run: |
+          cd CLIENT\awc-vcam
+          cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllGetClassObject" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllCanUnloadNow" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllRegisterServer" >nul || exit /b 1
+          dumpbin /EXPORTS awc_mf_vcam.dll | findstr /C:"DllUnregisterServer" >nul || exit /b 1
+
+      - name: Build release awc-gui.exe (Slint + Skia)
+        working-directory: CLIENT/awc-gui
+        run: cargo build --release
+
+      - name: Package awc-windows-x64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/awc-windows-x64 | Out-Null
+          Copy-Item CLIENT/awc-gui/target/release/awc-gui.exe dist/awc-windows-x64/
+          Copy-Item CLIENT/awc-vcam/awc_mf_vcam.dll dist/awc-windows-x64/
+          Copy-Item CLIENT/awc-vcam/install-vcam.ps1 dist/awc-windows-x64/
+          Copy-Item CLIENT/awc-gui/assets/awc.ico dist/awc-windows-x64/
+          Copy-Item README.md dist/awc-windows-x64/
+          Copy-Item LICENSE dist/awc-windows-x64/
+          Compress-Archive -Path dist/awc-windows-x64/* -DestinationPath dist/awc-windows-x64.zip -Force
+          Copy-Item CLIENT/awc-gui/target/release/awc-gui.exe dist/awc-gui.exe -Force
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: awc-release-windows-x64
+          path: |
+            dist/awc-gui.exe
+            dist/awc-windows-x64.zip
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/awc-gui.exe
+            dist/awc-windows-x64.zip
+          generate_release_notes: true
+
+  android-release:
+    name: Build Release Android APK (AWA)
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/android-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: AWA
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Release Keystore (when secrets configured)
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/awa-release.jks"
+            echo "ks_path=$RUNNER_TEMP/awa-release.jks" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to debug signing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assemble Release APK
+        env:
+          AWA_KEYSTORE_PATH: ${{ steps.signing.outputs.ks_path }}
+          AWA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AWA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AWA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../awa-release.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: awa-release-apk
+          path: awa-release.apk
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: awa-release.apk
+          generate_release_notes: true

@@ -15,19 +15,31 @@ android {
         applicationId = "com.sjbtechnologies.awa"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("AWA_KEYSTORE_PATH")
+        val ksPass = System.getenv("AWA_KEYSTORE_PASSWORD")
+        val keyAliasEnv = System.getenv("AWA_KEY_ALIAS")
+        val keyPassEnv = System.getenv("AWA_KEY_PASSWORD")
+        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !keyAliasEnv.isNullOrBlank() && !keyPassEnv.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPassEnv
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // NOTE: this is the DEBUG key. It is fine for local/sideload builds but must be
-            // replaced with a real upload key before publishing anywhere - a debug-signed
-            // release is rejected by Play and is trivially spoofable.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

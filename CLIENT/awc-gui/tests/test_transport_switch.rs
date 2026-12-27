@@ -3,7 +3,7 @@
 //! Counts *preview* frames (not vcam publishes) so the test is robust when
 //! another process holds the OBS virtual camera.
 //!
-//! Requires: USB forwards (127.0.0.1:8080/8554) AND Wi-Fi (192.168.29.140)
+//! Requires: USB forwards (127.0.0.1:8080/8554) AND Wi-Fi (set `AWC_WIFI_IP`)
 //! both live, phone foreground and streaming.
 //! Run with: cargo test --test test_transport_switch -- --ignored --nocapture
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,10 @@ use awc_gui::core::state::SharedAppState;
 use awc_gui::stream::stream_worker;
 
 const USB_IP: &str = "127.0.0.1";
-const WIFI_IP: &str = "192.168.29.140";
+
+fn wifi_ip() -> String {
+    std::env::var("AWC_WIFI_IP").unwrap_or_else(|_| "192.168.1.100".to_string())
+}
 
 fn drain_preview(
     rx: &std::sync::mpsc::Receiver<awc_gui::core::state::PreviewFrame>,
@@ -67,7 +70,8 @@ fn test_transport_switch_make_before_break() {
     println!(">>> phase USB: {} preview frames", usb_frames);
 
     // Phase 2: race to WiFi while USB keeps publishing.
-    switch_to(&state, WIFI_IP);
+    let wifi = wifi_ip();
+    switch_to(&state, &wifi);
     let wifi_frames = drain_preview(&preview_rx, 9000);
     println!(">>> phase WiFi: {} preview frames", wifi_frames);
 

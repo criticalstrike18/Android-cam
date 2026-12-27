@@ -11,9 +11,10 @@
 </p>
 
 <p align="center">
+  <strong>Release:</strong> <a href="https://github.com/criticalstrike18/Android-cam/releases"><img src="https://img.shields.io/github/v/release/criticalstrike18/Android-cam?display_name=tag" alt="Latest Release" /></a> &nbsp;|&nbsp;
   <strong>License:</strong> GPL-3.0 &nbsp;|&nbsp;
-  <strong>Protocol:</strong> <code>awa-raw-v1</code> TCP (:8555) + HTTP/WS (:8080) &nbsp;|&nbsp;
-  <strong>CI:</strong> GitHub Actions (<code>android</code>, <code>desktop</code>, <code>vcam-dll</code>)
+  <strong>UI:</strong> Pure Rust + Slint 1.9 (Skia) &nbsp;|&nbsp;
+  <strong>Protocol:</strong> <code>awa-raw-v1</code> TCP (:8555)
 </p>
 
 ---
@@ -30,7 +31,7 @@ Android Phone (AWA v1.1.0)
     -> HTTP/WS control plane (:8080)
           |
           v  USB (auto adb forward) or 5 GHz Wi-Fi
-Windows PC (awc-gui.exe, Rust + egui)
+Windows PC (awc-gui.exe, Rust + Slint 1.9 / Skia)
   Raw TCP reader (ioctlsocket FIONREAD live-edge catch-up)
     -> NVDEC HW decode (nvcuda.dll + nvcuvid.dll, display_delay=0)
     -> Zero-copy CUDA-D3D11 VRAM interop (no D2H->H2D roundtrip)
@@ -47,10 +48,10 @@ Windows PC (awc-gui.exe, Rust + egui)
 
 | Component | Path | Purpose |
 | --- | --- | --- |
-| **AWA** (Android app) | [`AWA/`](AWA/) | Direct Camera2 -> MediaCodec streamer, unlocks front & rear `1440p30` / `4K30`, screen-off foreground service, 10s idle auto-pause (**no charge cap**). |
-| **AWC Desktop** (Rust client) | [`CLIENT/awc-gui/`](CLIENT/awc-gui/) | Native Windows GUI + full scriptable CLI, NVDEC + CUDA-D3D11 interop, HLSL shader processor, decoupled bokeh blur, custom aperture-link icon. |
-| **AWC Camera** (MF DLL) | [`CLIENT/awc-vcam/`](CLIENT/awc-vcam/) | Pure Win32 C++ `IMFVirtualCamera` COM DLL (`awc_mf_vcam.dll`) exposing `AWC Camera` across Win32 and UWP apps (Teams, Meet, Zoom, Discord, Instagram, Camera). |
-| **CI Pipeline** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Cached GitHub Actions builds for `awc-gui.exe`, `app-debug.apk`, and `awc_mf_vcam.dll` (with `dumpbin /EXPORTS` verification). |
+| **AWA** (Android app) | [`AWA/`](AWA/) | Direct Camera2 -> MediaCodec streamer, unlocks front & rear `1440p30` / `4K30`, screen-off foreground service, `BootReceiver` idle listener, 10s idle auto-pause (**no root required**). |
+| **AWC Desktop** (Rust client) | [`CLIENT/awc-gui/`](CLIENT/awc-gui/) | Pure Rust + Slint 1.9 (Sotto-inspired obsidian UI) + full CLI, NVDEC + CUDA-D3D11 interop, HLSL shaders, bokeh blur, PE icon & version resource. |
+| **AWC Camera** (MF DLL) | [`CLIENT/awc-vcam/`](CLIENT/awc-vcam/) | Pure Win32 C++ `IMFVirtualCamera` COM DLL (`awc_mf_vcam.dll`) exposing `AWC Camera` across Win32 and UWP apps with `Start`/`Stop` idle wake signaling. |
+| **CI & Releases** | [`.github/workflows/`](.github/workflows/) | Cached builds (`ci.yml`) + tag-triggered GitHub Releases (`release.yml`) publishing `awc-windows-x64.zip`, `awc-gui.exe`, and `awa-release.apk`. |
 
 ---
 
@@ -73,7 +74,8 @@ Windows PC (awc-gui.exe, Rust + egui)
   - Adjustable `--blur-strength 0.0..1.0`.
 - **Full CLI Control**: Every setting is controllable headlessly via command line with automatic `adb forward` on `--mode usb`, JSON `--status`, `--set`, and `--save-frame <path.ppm>` snapshots.
 - **Make-Before-Break Transport Racing**: Switching USB ↔ Wi-Fi races the new endpoint to its first keyframe before cutover while keeping the live session publishing.
-- **Redesigned Original Brand Identity**: Custom obsidian + electric-teal/emerald "aperture link" logos for both mobile (broadcast arcs + adaptive/monochrome icons + notification icon) and desktop (16:9 viewfinder brackets + embedded PE `.ico` + window icon + inline vector header mark).
+- **Redesigned Original Brand Identity**: Custom obsidian + electric-teal/emerald "aperture link" logos for both mobile (broadcast arcs + adaptive/monochrome icons + notification icon) and desktop (16:9 viewfinder brackets + embedded PE `.ico` + Slint window/header icon).
+- **10-Minute On-Demand Camera Sleep & Wake**: Listens on `\\.\pipe\AWC_MF_VCam_Ctrl_v1` for `AWC Camera` `Start()` / `Stop()` events; disconnects `:8555` after `--idle-timeout-secs` (default `600`, `0` disables) so the phone closes Camera2 completely (`0.0%` CPU) and wakes immediately when an app opens the camera (with `adb shell am start` cold-wake fallback).
 
 ### Dedicated Virtual Camera (`awc_mf_vcam.dll`)
 - Pure Win32 C++ `IMFMediaSource2` COM DLL registered for Windows 11 `MFCreateVirtualCamera` (`AWC Camera`).
@@ -186,6 +188,7 @@ adb shell am start -n com.sjbtechnologies.awa/.MainActivity
 | `--vcam auto\|mf\|obs` | Force virtual camera backend (default `auto`: tries `AWC Camera`, falls back to OBS). |
 | `--blur off\|auto\|nvidia` | Background blur matte backend (default `off`). |
 | `--blur-strength <0..1>` | Dual-Kawase bokeh strength (default `0.65`). |
+| `--idle-timeout-secs <N>` | Disconnect phone after `N` seconds with no `AWC Camera` app active (default `600`; `0` disables). |
 | `--save-frame <path.ppm>` | Save one upright processed snapshot after 30 live frames. |
 
 > **Tip for scripting piped stdout on Windows:** When calling `awc-gui.exe --status --mode usb` inside a PowerShell pipe (`| Out-String`), run `adb start-server` beforehand so a cold `adb` daemon does not inherit and hold the redirected stdout pipe open.
@@ -200,6 +203,28 @@ adb shell am start -n com.sjbtechnologies.awa/.MainActivity
   cl /nologo /std:c++17 /O2 /EHsc /MT /LD /DUNICODE /D_UNICODE awc_mf_vcam.cpp /Fe:awc_mf_vcam.dll /link /DEF:awc_mf_vcam.def mf.lib mfplat.lib mfuuid.lib mfsensorgroup.lib ole32.lib advapi32.lib propsys.lib ksuser.lib
   ```
 - **Android (`AWA`)**: `cd AWA && ./gradlew assembleDebug` (JDK 17, Android SDK).
+
+---
+
+## Root vs External Requirements
+
+- **Android root required:** **None.** Every shipped feature (including front `1440p30`/`4K30` unlock, `QTI-LL-CBR`, screen-off streaming, 10s camera auto-pause, `BootReceiver`, metadata rotation) runs on unrooted Android.
+- **External / one-time setup requirements:**
+  - `AWC Camera` (`awc_mf_vcam.dll` + 10-min app-triggered sleep/wake): Windows 11 + one-time Admin `install-vcam.ps1`.
+  - OBS Virtual Camera fallback: OBS Studio or `regsvr32` registration (Admin).
+  - Background blur (`--blur nvidia`): NVIDIA RTX GPU + Maxine Video Effects SDK `0.7.x`.
+  - `NVDEC` + `CUDA-D3D11` interop: NVIDIA GPU + standard display driver (CPU fallback otherwise).
+  - USB mode (`--mode usb`): `adb.exe` on `PATH` + USB Debugging authorized (Wi-Fi mode needs none).
+  - Doze reliability: `adb shell dumpsys deviceidle whitelist +com.sjbtechnologies.awa` (or *Battery → Unrestricted*).
+
+## Release Cycles (Sotto-Style)
+
+Push a version tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml):
+```powershell
+git tag v1.2.0
+git push origin v1.2.0
+```
+This builds and publishes `awc-gui.exe`, `awc-windows-x64.zip` (`awc-gui.exe` + `awc_mf_vcam.dll` + `install-vcam.ps1` + `awc.ico`), and `awa-release.apk` with auto-generated release notes. Set optional repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` for production APK signing (otherwise falls back to debug signing with a CI warning).
 
 ---
 

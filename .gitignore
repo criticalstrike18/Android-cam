@@ -16,12 +16,16 @@ App-old
 .vs/
 .vscode/
 
-# Build artifacts
+# Build artifacts & prebuilt binaries (ship via GitHub Releases, not git)
 target/
 **/target/
 **/build/
 .gradle/
 **/.gradle/
+*.apk
+*.aab
+CLIENT/*.exe
+CLIENT/awc-gui/client_*.log
 *.log
 **/*.log
 
