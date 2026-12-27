@@ -507,9 +507,11 @@ class AwaCameraEngine(
 
         val attempts = if (config.isHevc) {
             listOf(
+                // QTI vendor low-latency succeeds directly on Snapdragon OMX encoders;
+                // putting it first avoids wasted failed configure() calls on every switch.
+                Attempt("HEVC Main QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, true, true),
                 Attempt("HEVC Main LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, true, true, true),
                 Attempt("HEVC Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, false, false, true),
-                Attempt("HEVC Main QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, true, true),
                 Attempt("HEVC Main Lat0-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, true, false, true),
                 Attempt("HEVC Main CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false, true),
                 Attempt("HEVC Main CBR-NoColor", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false, false),
@@ -518,9 +520,9 @@ class AwaCameraEngine(
             )
         } else {
             listOf(
+                Attempt("H.264 High QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, true, true),
                 Attempt("H.264 High LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, true, true, true),
                 Attempt("H.264 High LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, false, false, true),
-                Attempt("H.264 High QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, true, true),
                 Attempt("H.264 High Lat0-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, true, false, true),
                 Attempt("H.264 High CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false, true),
                 Attempt("H.264 High CBR-NoColor", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false, false),
@@ -875,24 +877,30 @@ class AwaCameraEngine(
                         try {
                             val buf = codec.getOutputBuffer(outIdx)
                             if (buf != null && info.size > 0) {
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                val bytes = ByteArray(info.size)
-                                buf.get(bytes)
-
                                 val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                                 val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
                                 if (isConfig) {
+                                    buf.position(info.offset)
+                                    buf.limit(info.offset + info.size)
+                                    val bytes = ByteArray(info.size)
+                                    buf.get(bytes)
                                     rawServer.broadcastConfig(bytes, info.presentationTimeUs)
                                 } else {
                                     val rot = activeConfig.rotationCode
                                     val rotChanged = (rot != lastSentRotation)
                                     lastSentRotation = rot
-                                    rawServer.broadcastFrame(bytes, info.presentationTimeUs, isKey, rotChanged)
+                                    // Avoid allocating/copying ~180KB per 4K frame when no client is attached.
+                                    if (rawServer.clientCount.get() > 0) {
+                                        buf.position(info.offset)
+                                        buf.limit(info.offset + info.size)
+                                        val bytes = ByteArray(info.size)
+                                        buf.get(bytes)
+                                        rawServer.broadcastFrame(bytes, info.presentationTimeUs, isKey, rotChanged)
+                                    }
                                     totalEncodedFrames.incrementAndGet()
                                     statsFrames++
-                                    statsBytes += bytes.size
+                                    statsBytes += info.size
 
                                     val now = System.nanoTime()
                                     val lagMs = (now / 1000L - info.presentationTimeUs) / 1000.0

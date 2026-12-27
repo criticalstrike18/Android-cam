@@ -1,8 +1,7 @@
 package com.sjbtechnologies.awa.stream
 
 import android.util.Log
-import java.io.BufferedOutputStream
-import java.io.DataOutputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -223,22 +222,27 @@ class RawStreamServer(
         private val alive = AtomicBoolean(true)
         private val lock = Object()
         private val queue = ArrayDeque<FramePacket>(4)
+        private val hdrBuf = ByteArray(16)
         private var awaitingKeyframe = initialConfig != null
         private var lastDropRequestNs = 0L
 
         fun start() {
             Thread({
-                var out: DataOutputStream? = null
+                var out: OutputStream? = null
                 try {
-                    out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 64 * 1024))
-                    // 12-byte session header
-                    out.write(MAGIC)
-                    out.writeByte(PROTOCOL_VERSION.toInt())
-                    out.writeByte(codec.toInt())
-                    out.writeByte(rotationCode.toInt())
-                    out.writeByte(0)
-                    out.writeShort(width)
-                    out.writeShort(height)
+                    out = socket.getOutputStream()
+                    // 12-byte session header written in a single syscall.
+                    val sessionHdr = ByteArray(12)
+                    System.arraycopy(MAGIC, 0, sessionHdr, 0, 4)
+                    sessionHdr[4] = PROTOCOL_VERSION
+                    sessionHdr[5] = codec
+                    sessionHdr[6] = rotationCode
+                    sessionHdr[7] = 0
+                    sessionHdr[8] = ((width ushr 8) and 0xFF).toByte()
+                    sessionHdr[9] = (width and 0xFF).toByte()
+                    sessionHdr[10] = ((height ushr 8) and 0xFF).toByte()
+                    sessionHdr[11] = (height and 0xFF).toByte()
+                    out.write(sessionHdr)
                     out.flush()
 
                     // Send cached SPS/PPS (or VPS/SPS/PPS) immediately if available.
@@ -321,12 +325,26 @@ class RawStreamServer(
             }
         }
 
-        private fun writePacket(out: DataOutputStream, pkt: FramePacket) {
-            out.writeLong(pkt.ptsUs)
-            out.writeByte(pkt.flags.toInt())
-            out.writeByte(pkt.rotationCode.toInt())
-            out.writeShort(0)
-            out.writeInt(pkt.data.size)
+        private fun writePacket(out: OutputStream, pkt: FramePacket) {
+            val pts = pkt.ptsUs
+            hdrBuf[0] = ((pts ushr 56) and 0xFF).toByte()
+            hdrBuf[1] = ((pts ushr 48) and 0xFF).toByte()
+            hdrBuf[2] = ((pts ushr 40) and 0xFF).toByte()
+            hdrBuf[3] = ((pts ushr 32) and 0xFF).toByte()
+            hdrBuf[4] = ((pts ushr 24) and 0xFF).toByte()
+            hdrBuf[5] = ((pts ushr 16) and 0xFF).toByte()
+            hdrBuf[6] = ((pts ushr 8) and 0xFF).toByte()
+            hdrBuf[7] = (pts and 0xFF).toByte()
+            hdrBuf[8] = pkt.flags
+            hdrBuf[9] = pkt.rotationCode
+            hdrBuf[10] = 0
+            hdrBuf[11] = 0
+            val sz = pkt.data.size
+            hdrBuf[12] = ((sz ushr 24) and 0xFF).toByte()
+            hdrBuf[13] = ((sz ushr 16) and 0xFF).toByte()
+            hdrBuf[14] = ((sz ushr 8) and 0xFF).toByte()
+            hdrBuf[15] = (sz and 0xFF).toByte()
+            out.write(hdrBuf)
             out.write(pkt.data)
             out.flush()
         }
