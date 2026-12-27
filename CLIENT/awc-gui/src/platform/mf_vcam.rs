@@ -245,9 +245,9 @@ impl Drop for MfVirtualCamera {
         // Wake ConnectNamedPipe if the writer is waiting for a FrameServer client.
         unsafe {
             use windows::core::w;
-            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::Foundation::{CloseHandle, GENERIC_READ};
             use windows::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, GENERIC_READ, OPEN_EXISTING,
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
             };
             if let Ok(h) = CreateFileW(
                 w!(r"\\.\pipe\AWC_MF_VCam_v1"),
@@ -302,7 +302,7 @@ fn pipe_writer_loop(
             bInheritHandle: false.into(),
         };
 
-        let pipe = match CreateNamedPipeW(
+        let pipe = CreateNamedPipeW(
             w!(r"\\.\pipe\AWC_MF_VCam_v1"),
             PIPE_ACCESS_OUTBOUND,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -311,16 +311,17 @@ fn pipe_writer_loop(
             4096,
             0,
             if sd_ok { Some(&sa) } else { None },
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("[VirtualCam] CreateNamedPipeW failed: {e:?}");
-                if sd_ok {
-                    let _ = LocalFree(Some(HLOCAL(sd.0)));
-                }
-                return;
+        );
+        if pipe.is_invalid() {
+            eprintln!(
+                "[VirtualCam] CreateNamedPipeW failed: {:?}",
+                windows::Win32::Foundation::GetLastError()
+            );
+            if sd_ok {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
-        };
+            return;
+        }
         if sd_ok {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }

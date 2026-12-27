@@ -6,7 +6,6 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
-#include <mfsensorgroup.h>
 #include <mfvirtualcamera.h>
 #include <ks.h>
 #include <ksmedia.h>
