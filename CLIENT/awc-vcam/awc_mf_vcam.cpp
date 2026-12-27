@@ -364,7 +364,7 @@ public:
             *ppv = static_cast<IMFMediaStream2*>(this);
         } else if (riid == IID_IMFAttributes) {
             *ppv = static_cast<IMFAttributes*>(this);
-        } else if (riid == IID_IKsControl) {
+        } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
         } else {
             *ppv = nullptr;
@@ -610,7 +610,7 @@ public:
             *ppv = static_cast<IMFGetService*>(this);
         } else if (riid == IID_IMFSampleAllocatorControl) {
             *ppv = static_cast<IMFSampleAllocatorControl*>(this);
-        } else if (riid == IID_IKsControl) {
+        } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
         } else {
             *ppv = nullptr;
