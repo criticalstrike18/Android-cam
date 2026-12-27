@@ -1,10 +1,10 @@
 ; AWC Desktop — Inno Setup 6 Windows Installer
 ; Bundles awc-gui.exe, awc.ico, awc_mf_vcam.dll, install-vcam.ps1, README.md, and LICENSE.
 ; Compiles on GitHub Actions windows-latest via:
-;   ISCC.exe /DAppVersion=1.2.0 desktop\installer\awc-setup.iss
+;   ISCC.exe /DAppVersion=0.1.0 desktop\installer\awc-setup.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "0.1.0"
 #endif
 
 #ifndef DistDir

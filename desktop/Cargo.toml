@@ -1,6 +1,6 @@
 [package]
 name = "awc-gui"
-version = "1.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "AWC Desktop — Hardware-accelerated Android 4K webcam client built with Rust and Slint"
 license = "GPL-3.0"

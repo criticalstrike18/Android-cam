@@ -4,9 +4,9 @@ Measured live on:
 - **Phone**: Samsung Galaxy M51 (`SM-M515F`, Snapdragon 730G, unrooted Android API 36, USB)
 - **PC**: Windows 11, NVIDIA GeForce RTX 3050 Laptop GPU (`NVDEC` + `CUDA-D3D11` interop)
 
-## Summary Improvements (Baseline → v1.2.0)
+## Summary Improvements (Baseline → v0.1.0)
 
-| Metric | Baseline (Pre-Phase-1 / SW) | Final (Phase 5 / v1.2.0) | Change |
+| Metric | Baseline (Pre-Phase-1 / SW) | Final (Phase 5 / v0.1.0) | Change |
 | --- | --- | --- | --- |
 | Phone idle CPU (screen off, 0 clients) | `33.0%` | **`0.0%`** (10s auto-pause) | **`-100.0%`** |
 | Steady-state `4K30` dropped frames | Stalled / `39` per 3s (OBS blur) | **`0`** (`init_skip` separated) | **`-100.0%`** |
@@ -22,7 +22,7 @@ Measured live on:
 | `720p` H.264 / HEVC bitrate ceiling | `2.36 Mbps` (Baseline L10) | **`8.0 Mbps` H.264 / `5.0 Mbps` HEVC** | **`+239%` / `+112%`** |
 | Android APK size | `23.48 MB` | **`21.41 MB`** | **`-8.8%`** |
 
-## v1.2.0 Live Verification (Slint 1.9 Release Binary)
+## v0.1.0 Live Verification (Slint 1.9 Release Binary)
 
 - **Binary size** (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`): `20,809,728` bytes (`19.8 MB`).
 - **`4K30` HEVC, blur off (`8s` headless USB)**:

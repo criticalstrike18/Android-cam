@@ -2,7 +2,7 @@
 
 All notable changes to Android-cam (`AWA` + `AWC Desktop` + `awc_mf_vcam.dll`) are documented here.
 
-## [1.2.0] — 2026-12-27
+## [0.1.0] — 2026-12-27
 
 ### Added
 - **Sotto-inspired Slint 1.9 Desktop UI (`awc-gui.exe`)**: Rebuilt the Windows client in pure Rust + Slint (`renderer-skia-opengl` + software fallback) using obsidian zinc tokens, Inter / Playfair Display / Consolas typography, animated sliding switches, segmented `Stream` / `Camera` / `Effects` tabs, custom sliders, and aspect-preserving live preview.
@@ -14,7 +14,7 @@ All notable changes to Android-cam (`AWA` + `AWC Desktop` + `awc_mf_vcam.dll`) a
 
 ### Changed
 - **Standardized repository layout**: Renamed `AWA/` → `android/`, `CLIENT/awc-gui/` → `desktop/`, `CLIENT/awc-vcam/` → `vcam/`, and organized docs under `docs/` (`USB_SETUP.md`, `BENCHMARKS.md`) and screenshots under `assets/screenshots/`.
-- **Purged unneeded files & history bloat**: Removed dead `egui` UI files and uncompilable slider tests, `android/.idea/`, `CppProperties.json`, stale `QUICKSTART.md` / `USB_CONNECTION.md` / `STATUS.md`, unused `obs-virtualcam-module*.dll`, obsolete `awc.rc` / `awc_icon_64.rgba`, old `Screenshot_*` files, and `thumb.jpg`; replaced with fresh `v1.2.0` screenshots (LAN IP redacted).
+- **Purged unneeded files & history bloat**: Removed dead `egui` UI files and uncompilable slider tests, `android/.idea/`, `CppProperties.json`, stale `QUICKSTART.md` / `USB_CONNECTION.md` / `STATUS.md`, unused `obs-virtualcam-module*.dll`, obsolete `awc.rc` / `awc_icon_64.rgba`, old `Screenshot_*` files, and `thumb.jpg`; replaced with fresh `v0.1.0` screenshots (LAN IP redacted).
 - **Updated in-app API docs & signing**: Updated `HelpActivity.kt` and `help.html` from legacy RTSP `:8554` / old repo link to `awa-raw-v1` `:8555` and `criticalstrike18/Android-cam`; enabled env-var-driven Android release signing and Rust `lto = "fat"` + `strip = true` (`19.8 MB`).
 
 ## [1.1.0] — Phases 1–5

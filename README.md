@@ -29,7 +29,7 @@
 ## Architecture
 
 ```text
-Android Phone (android/ — AWA v1.2.0)
+Android Phone (android/ — AWA v0.1.0)
   Camera2 (HQ Spectra ISP, 50Hz/AUTO antibanding, EIS off)
     -> MediaCodec InputSurface (OMX.qcom QTI-LL-CBR, B=0, GOP=2s, HEVC default)
     -> awa-raw-v1 framed TCP (:8555, 1 MB buffers, 3-frame live-edge queue)
@@ -72,7 +72,7 @@ Windows PC (desktop/ — awc-gui.exe, Rust + Slint 1.9 / Skia)
 - **Universal Windows virtual camera**: Dedicated `IMFVirtualCamera` (`AWC Camera`) works in Teams, Google Meet, Zoom, Discord, Instagram, and Windows Camera, with automatic OBS Virtual Camera fallback.
 - **Scriptable CLI & make-before-break failover**: Full headless control (`--status`, `--set`, `--headless`, `--save-frame`) and zero-gap USB ↔ Wi-Fi switching.
 
-See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full Phase 1–5 and `v1.2.0` measurements (`-100%` idle CPU, `-93%` first-keyframe latency, `-89%` `4K30` decode+GPU time, `-76%` blur frame time, `+300%` front camera resolution) and honest hardware limits.
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full Phase 1–5 and `v0.1.0` measurements (`-100%` idle CPU, `-93%` first-keyframe latency, `-89%` `4K30` decode+GPU time, `-76%` blur frame time, `+300%` front camera resolution) and honest hardware limits.
 
 ---
 
@@ -171,11 +171,11 @@ cd android && ./gradlew assembleDebug
 Push a version tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```powershell
-git tag v1.2.0
-git push origin v1.2.0
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
-Publishes `AWC-Setup-v1.2.0-windows-x64.exe`, `awc-windows-x64.zip`, `awc-gui.exe`, and `awa-release.apk` with auto-generated release notes. Configure `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in repository secrets for signed release APKs (otherwise CI falls back to debug signing with a warning).
+Publishes `AWC-Setup-v0.1.0-windows-x64.exe`, `awc-windows-x64.zip`, `awc-gui.exe`, and `awa-release.apk` with auto-generated release notes. Configure `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in repository secrets for signed release APKs (otherwise CI falls back to debug signing with a warning).
 
 ## Contributing & Security
 
