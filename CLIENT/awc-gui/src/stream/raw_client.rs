@@ -41,6 +41,31 @@ fn set_low_latency_socket(stream: &TcpStream) {
     }
 }
 
+#[cfg(windows)]
+fn socket_bytes_available(stream: &TcpStream) -> usize {
+    use std::os::windows::io::AsRawSocket;
+    unsafe {
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32;
+        }
+        // FIONREAD = _IOR('f', 127, u_long)
+        const FIONREAD: i32 = 0x4004_667f;
+        let mut avail: u32 = 0;
+        let s = stream.as_raw_socket() as usize;
+        if ioctlsocket(s, FIONREAD, &mut avail) == 0 {
+            avail as usize
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn socket_bytes_available(_stream: &TcpStream) -> usize {
+    0
+}
+
 #[cfg(not(windows))]
 fn set_low_latency_socket(_stream: &TcpStream) {}
 
@@ -225,6 +250,12 @@ impl RawStreamSession {
 
     pub fn reader_buffer_len(&self) -> usize {
         0
+    }
+
+    /// Bytes already queued across `BufReader` and the OS TCP receive buffer.
+    /// Used for live-edge catch-up without false-triggering on single large 4K frames.
+    pub fn pending_bytes(&self) -> usize {
+        self.reader.buffer().len() + socket_bytes_available(self.reader.get_ref())
     }
 
     /// Timeout-safe exact read: preserves already-read bytes if a read timeout

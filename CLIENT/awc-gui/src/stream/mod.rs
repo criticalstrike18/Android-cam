@@ -1,4 +1,6 @@
+pub mod gpu_proc;
 pub mod mf;
+pub mod nvdec;
 pub mod pipeline;
 pub mod raw_client;
 pub mod rtsp;
@@ -13,7 +15,9 @@ use std::time::{Duration, Instant};
 use crate::core::config::{CAM_HEIGHT, CAM_WIDTH, RAW_PORT, RTSP_PORT};
 use crate::core::state::{PreviewFrame, SharedAppState, StreamStage};
 use crate::platform::virtual_cam::VirtualCamera;
+use crate::stream::gpu_proc::GpuVideoProcessor;
 use crate::stream::mf::MfRtspDecoder;
+use crate::stream::nvdec::{NvdecDecoder, VideoColorInfo};
 use crate::stream::pipeline::{rotate_nv12, rotate_rgba, rotated_dims};
 use crate::stream::raw_client::{split_annexb_nalus, RawStreamSession};
 use crate::stream::rtsp::{is_keyframe_or_parameter, DecodeResult, DecoderHealth, InProcessRtspDecoder};
@@ -93,6 +97,20 @@ impl ActiveSession {
         }
     }
 
+    fn pending_bytes(&self) -> usize {
+        match self {
+            Self::Raw(r) => r.pending_bytes(),
+            Self::Rtsp(r) => r.reader_buffer_len(),
+        }
+    }
+
+    fn last_pts_us(&self) -> u64 {
+        match self {
+            Self::Raw(r) => r.last_pts_us,
+            Self::Rtsp(_) => 0,
+        }
+    }
+
     fn read_next_chunk(&mut self) -> Result<Option<IncomingChunk>, String> {
         match self {
             Self::Raw(raw) => match raw.read_next_frame()? {
@@ -124,22 +142,72 @@ impl ActiveSession {
     }
 }
 
-/// Decoder with Media Foundation hardware fast-path and software fallback.
-///
-/// The software decoder is boxed: it is several kilobytes, and inlining it here
-/// made every `ActiveDecoder` that much larger for no benefit. One allocation per
-/// session is irrelevant next to a decoder that runs all session.
+/// Hardware-first decoder:
+/// 1. Direct NVDEC (`nvcuvid.dll`) + D3D11 HLSL GPU rotate/scale/color (RTX 3050 / NVIDIA)
+/// 2. Optional Media Foundation HW experiment (`MF_ENABLE_HW=1`)
+/// 3. Software fallback (`openh264` / `rusty_h265`)
 enum ActiveDecoder {
+    Nvdec {
+        dec: Box<NvdecDecoder>,
+        gpu: Option<GpuVideoProcessor>,
+        last_color: VideoColorInfo,
+    },
     Hw(Box<MfRtspDecoder>),
     Sw(Box<InProcessRtspDecoder>),
 }
 
+struct DecodedOutput {
+    result: DecodeResult,
+    already_processed: bool,
+    dec_ms: f32,
+    gpu_ms: f32,
+}
+
+fn preview_dims_for(out_w: u32, out_h: u32) -> (u32, u32) {
+    let max_dim = out_w.max(out_h);
+    if max_dim == 0 {
+        return (0, 0);
+    }
+    let scale = if max_dim > 960 { 960.0 / max_dim as f32 } else { 1.0 };
+    let pw = ((out_w as f32 * scale).round() as u32).max(2) & !1;
+    let ph = ((out_h as f32 * scale).round() as u32).max(2) & !1;
+    (pw, ph)
+}
+
+#[inline]
+fn live_edge_bytes(w: u32, h: u32) -> usize {
+    // Strictly above a single typical P-frame so live-edge catch-up never triggers falsely.
+    (((w as usize) * (h as usize)) / 6).clamp(128 * 1024, 512 * 1024)
+}
+
 impl ActiveDecoder {
     fn create(codec: crate::stream::rtsp_client::RtspCodec, sps_pps: &[Vec<u8>]) -> Self {
+        let force_sw = std::env::var("AWC_FORCE_SW").is_ok();
+        if !force_sw {
+            match NvdecDecoder::new(codec) {
+                Ok(mut dec) => {
+                    dec.prime(sps_pps);
+                    let gpu = match GpuVideoProcessor::new() {
+                        Ok(g) => Some(g),
+                        Err(e) => {
+                            eprintln!("[StreamWorker] D3D11 HLSL processor unavailable ({e}); using CPU post-proc");
+                            None
+                        }
+                    };
+                    return Self::Nvdec {
+                        dec: Box::new(dec),
+                        gpu,
+                        last_color: VideoColorInfo::default(),
+                    };
+                }
+                Err(e) => {
+                    println!("[StreamWorker] NVDEC unavailable ({e}); trying fallback decoder");
+                }
+            }
+        }
         // MF hardware decode is EXPERIMENTAL (MFT stays silent on the live NALU
-        // feed path; see tests/test_mf_debug.rs). Default to proven software
-        // decode; opt into the HW experiment with MF_ENABLE_HW=1.
-        if std::env::var("MF_ENABLE_HW").is_ok() {
+        // feed path; see tests/test_mf_debug.rs). Opt in with MF_ENABLE_HW=1.
+        if !force_sw && std::env::var("MF_ENABLE_HW").is_ok() {
             match MfRtspDecoder::new(codec) {
                 Ok(mut mf) => {
                     mf.prime(sps_pps);
@@ -157,10 +225,25 @@ impl ActiveDecoder {
         Self::Sw(Box::new(sw))
     }
 
-    /// Decoder failure counters, for logging and health display. The MF decoder
-    /// has no comparable counters, so it reports none.
+    fn backend_label(&self) -> &'static str {
+        match self {
+            Self::Nvdec { gpu: Some(_), .. } => "nvdec+d3d11",
+            Self::Nvdec { gpu: None, .. } => "nvdec+cpu",
+            Self::Hw(_) => "mf",
+            Self::Sw(_) => "sw",
+        }
+    }
+
+    fn color_label(&self) -> &'static str {
+        match self {
+            Self::Nvdec { last_color, .. } => last_color.label(),
+            _ => "sw",
+        }
+    }
+
     fn set_parameter_sets(&mut self, sps_pps: &[Vec<u8>]) {
         match self {
+            Self::Nvdec { dec, .. } => dec.prime(sps_pps),
             Self::Hw(mf) => mf.prime(sps_pps),
             Self::Sw(sw) => sw.set_parameter_sets(sps_pps),
         }
@@ -168,23 +251,122 @@ impl ActiveDecoder {
 
     fn health(&self) -> DecoderHealth {
         match self {
-            Self::Hw(_) => DecoderHealth::default(),
+            Self::Nvdec { .. } | Self::Hw(_) => DecoderHealth::default(),
             Self::Sw(sw) => sw.health(),
         }
     }
 
-    fn decode_into_target(
+    #[allow(clippy::too_many_arguments)]
+    fn decode_frame(
         &mut self,
         nalu: &[u8],
-        target_w: u32,
-        target_h: u32,
+        pts_us: u64,
+        rot_deg: u16,
+        vcam_w: u32,
+        vcam_h: u32,
         out_nv12: &mut Vec<u8>,
         out_rgba: &mut Vec<u8>,
-        skip_preview: bool,
-    ) -> Result<Option<DecodeResult>, String> {
+        skip_output: bool,
+    ) -> Result<Option<DecodedOutput>, String> {
+        let t0 = Instant::now();
         match self {
-            Self::Hw(mf) => mf.decode_into_target(nalu, target_w, target_h, out_nv12, out_rgba, skip_preview),
-            Self::Sw(sw) => sw.decode_into_target(nalu, target_w, target_h, out_nv12, out_rgba, skip_preview),
+            Self::Nvdec { dec, gpu, last_color } => {
+                let frame_opt = dec.decode_annexb(nalu, pts_us, skip_output)?;
+                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                let frame = match frame_opt {
+                    Some(f) => f,
+                    None => return Ok(None),
+                };
+                *last_color = frame.color;
+                let (out_w, out_h) = rotated_dims(frame.width, frame.height, rot_deg);
+                if out_w != vcam_w || out_h != vcam_h {
+                    // Signal caller to rebuild virtual camera before copying a full frame.
+                    return Ok(Some(DecodedOutput {
+                        result: DecodeResult {
+                            src_w: frame.width,
+                            src_h: frame.height,
+                            prev_w: 0,
+                            prev_h: 0,
+                        },
+                        already_processed: true,
+                        dec_ms,
+                        gpu_ms: 0.0,
+                    }));
+                }
+
+                let tg = Instant::now();
+                let (prev_w, prev_h) = if !skip_output {
+                    preview_dims_for(out_w, out_h)
+                } else {
+                    (0, 0)
+                };
+                if let Some(proc_gpu) = gpu.as_mut() {
+                    proc_gpu.process_nv12(
+                        frame.nv12,
+                        frame.width,
+                        frame.height,
+                        out_w,
+                        out_h,
+                        prev_w,
+                        prev_h,
+                        rot_deg,
+                        frame.color,
+                        out_nv12,
+                        out_rgba,
+                        !skip_output,
+                    )?;
+                    let gpu_ms = tg.elapsed().as_secs_f32() * 1000.0;
+                    return Ok(Some(DecodedOutput {
+                        result: DecodeResult {
+                            src_w: frame.width,
+                            src_h: frame.height,
+                            prev_w,
+                            prev_h,
+                        },
+                        already_processed: true,
+                        dec_ms,
+                        gpu_ms,
+                    }));
+                }
+                // Fallback if D3D11 shader processor failed to init: copy NV12 and let caller rotate on CPU.
+                if out_nv12.len() != frame.nv12.len() {
+                    out_nv12.resize(frame.nv12.len(), 0);
+                }
+                out_nv12.copy_from_slice(frame.nv12);
+                Ok(Some(DecodedOutput {
+                    result: DecodeResult {
+                        src_w: frame.width,
+                        src_h: frame.height,
+                        prev_w: 0,
+                        prev_h: 0,
+                    },
+                    already_processed: false,
+                    dec_ms,
+                    gpu_ms: 0.0,
+                }))
+            }
+            Self::Hw(mf) => {
+                let (tw, th) = rotated_dims(vcam_w, vcam_h, rot_deg);
+                let res = mf.decode_into_target(nalu, tw, th, out_nv12, out_rgba, skip_output)?;
+                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                Ok(res.map(|result| DecodedOutput {
+                    result,
+                    already_processed: false,
+                    dec_ms,
+                    gpu_ms: 0.0,
+                }))
+            }
+            Self::Sw(sw) => {
+                let (tw, th) = rotated_dims(vcam_w, vcam_h, rot_deg);
+                let res = sw.decode_into_target(nalu, tw, th, out_nv12, out_rgba, skip_output)?;
+                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                Ok(res.map(|result| DecodedOutput {
+                    result,
+                    already_processed: false,
+                    dec_ms,
+                    gpu_ms: 0.0,
+                }))
+            }
         }
     }
 }
@@ -411,6 +593,11 @@ pub fn stream_worker(
         let mut last_frame_received = Instant::now();
         let mut reported = (RtpStats::default(), DecoderHealth::default());
         let mut last_health_report = Instant::now();
+        let mut last_perf_report = Instant::now();
+        let mut perf_frames = 0u32;
+        let mut perf_dec_ms = 0.0f32;
+        let mut perf_gpu_ms = 0.0f32;
+        let mut perf_drop_stale = 0u64;
 
         while running.load(Ordering::SeqCst) {
             let (connected_now, want_ip, want_gen) = {
@@ -539,7 +726,9 @@ pub fn stream_worker(
                 }
                 Ok(Some(IncomingChunk::Nalu(nalu))) => {
                     last_frame_received = Instant::now();
+                    let is_raw = matches!(session, ActiveSession::Raw(_));
                     let is_backlog = session.has_backlog();
+                    let catchup_skip = is_raw && session.pending_bytes() > live_edge_bytes(vcam.width, vcam.height);
                     let is_key = session.is_key_or_param(&nalu);
 
                     // Drop initial stale backlog packets until first clean keyframe at live edge
@@ -552,25 +741,34 @@ pub fn stream_worker(
                         }
                     }
 
-                    // If TCP buffer accumulated heavy backlog (>64KB), drop non-keyframes to snap back to live edge
-                    if is_backlog && session.reader_buffer_len() > 64 * 1024 {
+                    // If legacy RTSP TCP buffer accumulated heavy backlog (>64KB), snap to next keyframe
+                    if !is_raw && is_backlog && session.reader_buffer_len() > 64 * 1024 {
                         waiting_for_keyframe = true;
                         continue;
                     }
 
                     let rot_deg = session.rotation_deg();
                     let (dec_target_w, dec_target_h) = rotated_dims(vcam.width, vcam.height, rot_deg);
+                    let skip_output = is_backlog || catchup_skip;
+                    if catchup_skip {
+                        perf_drop_stale += 1;
+                    }
 
-                    // Decode directly to pre-rotation VirtualCamera dimensions without allocating full 4K intermediate NV12
-                    match decoder.decode_into_target(
+                    match decoder.decode_frame(
                         &nalu,
-                        dec_target_w,
-                        dec_target_h,
+                        session.last_pts_us(),
+                        rot_deg,
+                        vcam.width,
+                        vcam.height,
                         &mut nv12_buf,
                         &mut rgba_buf,
-                        is_backlog,
+                        skip_output,
                     ) {
-                        Ok(Some(res)) => {
+                        Ok(Some(decoded)) => {
+                            let res = decoded.result;
+                            perf_dec_ms += decoded.dec_ms;
+                            perf_gpu_ms += decoded.gpu_ms;
+                            perf_frames += 1;
                             let (out_w, out_h) = rotated_dims(res.src_w, res.src_h, rot_deg);
                             // The virtual camera publishes at the stream's native (rotated)
                             // resolution. When the source or rotation changes, rebuild it so
@@ -583,9 +781,8 @@ pub fn stream_worker(
                                 // Skip this transitional frame; buffers self-correct on next decode.
                                 continue;
                             }
-                            // Apply zero-phone-cost metadata rotation (moved to HLSL GPU shader in Phase 2).
-                            let nv12_out: &[u8] = if rot_deg == 0 {
-                                &nv12_buf
+                            let (nv12_out, preview_already_rotated): (&[u8], bool) = if decoded.already_processed || rot_deg == 0 {
+                                (&nv12_buf, decoded.already_processed)
                             } else {
                                 rotate_nv12(
                                     &nv12_buf,
@@ -594,12 +791,12 @@ pub fn stream_worker(
                                     rot_deg,
                                     &mut nv12_rot_buf,
                                 );
-                                &nv12_rot_buf
+                                (&nv12_rot_buf, false)
                             };
                             // Desktop preview always flows, even when the virtual camera
                             // is unavailable (driver missing or held by another app).
-                            if !is_backlog && res.prev_w > 0 && res.prev_h > 0 {
-                                let preview = if rot_deg == 0 {
+                            if !skip_output && res.prev_w > 0 && res.prev_h > 0 {
+                                let preview = if preview_already_rotated || rot_deg == 0 {
                                     PreviewFrame {
                                         width: res.prev_w as usize,
                                         height: res.prev_h as usize,
@@ -646,6 +843,25 @@ pub fn stream_worker(
                                             s.source_w = out_w;
                                             s.source_h = out_h;
                                         }
+                                    }
+                                    if last_perf_report.elapsed() >= Duration::from_secs(5) {
+                                        let n = perf_frames.max(1) as f32;
+                                        let dt = last_perf_report.elapsed().as_secs_f32().max(0.001);
+                                        println!(
+                                            "[Perf] backend={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} drop_stale={} src={}x{} color={}",
+                                            decoder.backend_label(),
+                                            perf_frames as f32 / dt,
+                                            perf_dec_ms / n,
+                                            perf_gpu_ms / n,
+                                            perf_drop_stale,
+                                            out_w,
+                                            out_h,
+                                            decoder.color_label(),
+                                        );
+                                        last_perf_report = Instant::now();
+                                        perf_frames = 0;
+                                        perf_dec_ms = 0.0;
+                                        perf_gpu_ms = 0.0;
                                     }
                                 }
                                 Err(e) => {
