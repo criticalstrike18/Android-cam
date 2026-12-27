@@ -29,7 +29,7 @@ fn set_low_latency_socket(stream: &TcpStream) {
         }
         const SOL_SOCKET: i32 = 0xffff;
         const SO_RCVBUF: i32 = 0x1002;
-        let size: i32 = 256 * 1024; // Small receive buffer prevents multi-second kernel backlog
+        let size: i32 = 1024 * 1024; // Holds full 4K30 IDR bursts cleanly without socket stall
         let s = stream.as_raw_socket() as usize;
         let _ = setsockopt(
             s,
@@ -217,11 +217,14 @@ impl RawStreamSession {
     }
 
     pub fn has_backlog(&self) -> bool {
-        self.reader.buffer().len() > 8 * 1024
+        // Phone-side RawStreamServer already enforces a bounded 3-frame live-edge
+        // queue and snaps slow clients to a keyframe; checking BufReader bytes (>8KB)
+        // falsely triggers on normal 1080p/4K frames and drops preview updates.
+        false
     }
 
     pub fn reader_buffer_len(&self) -> usize {
-        self.reader.buffer().len()
+        0
     }
 
     /// Timeout-safe exact read: preserves already-read bytes if a read timeout

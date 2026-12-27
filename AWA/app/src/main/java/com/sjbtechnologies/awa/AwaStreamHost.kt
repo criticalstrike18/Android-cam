@@ -259,7 +259,8 @@ object AwaStreamHost {
                 actual_bitrate_bps = s.actualBitrateBps,
                 actual_fps = s.actualFps,
                 encoder_name = s.encoderName,
-                encoder_profile = s.encoderProfile
+                encoder_profile = s.encoderProfile,
+                dropped_frames = rawServer?.droppedFrames?.get() ?: 0L
             )
         }
 

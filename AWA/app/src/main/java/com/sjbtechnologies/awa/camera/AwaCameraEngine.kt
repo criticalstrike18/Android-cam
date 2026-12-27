@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
 import android.media.MediaCodec
@@ -60,7 +61,13 @@ class AwaCameraEngine(
         val hasManualFocus: Boolean,
         val supportedSizes: List<Size>,
         val supportedFps: List<Int>,
-        val fpsRanges: List<Range<Int>>
+        val fpsRanges: List<Range<Int>>,
+        val noiseReductionMode: Int? = null,
+        val edgeMode: Int? = null,
+        val aberrationMode: Int? = null,
+        val hotPixelMode: Int? = null,
+        val shadingMode: Int? = null,
+        val antibandingMode: Int? = null
     )
 
     data class EngineConfig(
@@ -188,6 +195,45 @@ class AwaCameraEngine(
             fpsList.add(60)
         }
 
+        fun pickMode(key: CameraCharacteristics.Key<IntArray>, vararg preferred: Int): Int? {
+            val avail = chars.get(key) ?: return null
+            return preferred.firstOrNull { avail.contains(it) }
+        }
+
+        // Highest-quality Spectra ISP modes available on this sensor (zero CPU cost)
+        // plus AUTO/50Hz antibanding to eliminate indoor LED/fluorescent flicker bars.
+        val nrMode = pickMode(
+            CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+            CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+            CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        )
+        val edgeMode = pickMode(
+            CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
+            CameraMetadata.EDGE_MODE_HIGH_QUALITY,
+            CameraMetadata.EDGE_MODE_FAST
+        )
+        val abMode = pickMode(
+            CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES,
+            CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY,
+            CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST
+        )
+        val hpMode = pickMode(
+            CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES,
+            CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY,
+            CameraMetadata.HOT_PIXEL_MODE_FAST
+        )
+        val shMode = pickMode(
+            CameraCharacteristics.SHADING_AVAILABLE_MODES,
+            CameraMetadata.SHADING_MODE_HIGH_QUALITY,
+            CameraMetadata.SHADING_MODE_FAST
+        )
+        val antibandMode = pickMode(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES,
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+        )
+
         return CameraCaps(
             cameraId = camId,
             sensorOrientation = sensorOrientation,
@@ -199,7 +245,13 @@ class AwaCameraEngine(
             hasManualFocus = hasManualFocus,
             supportedSizes = supported.ifEmpty { listOf(Size(1280, 720)) },
             supportedFps = fpsList,
-            fpsRanges = fpsRanges
+            fpsRanges = fpsRanges,
+            noiseReductionMode = nrMode,
+            edgeMode = edgeMode,
+            aberrationMode = abMode,
+            hotPixelMode = hpMode,
+            shadingMode = shMode,
+            antibandingMode = antibandMode
         )
     }
 
@@ -390,12 +442,14 @@ class AwaCameraEngine(
     }
 
     private fun defaultBitrateBps(width: Int, height: Int, fps: Int, isHevc: Boolean): Int {
+        // Generous streaming ceilings so shadows, hair, and motion stay crisp with
+        // far less compression than typical MJPEG webcams.
         val base30 = when {
-            width >= 3840 || height >= 2160 -> if (isHevc) 20_000_000 else 35_000_000
-            width >= 2560 || height >= 1440 -> if (isHevc) 12_000_000 else 20_000_000
-            width >= 1920 || height >= 1080 -> if (isHevc) 7_000_000 else 12_000_000
-            width >= 1280 || height >= 720 -> if (isHevc) 4_000_000 else 6_000_000
-            else -> if (isHevc) 2_000_000 else 3_000_000
+            width >= 3840 || height >= 2160 -> if (isHevc) 28_000_000 else 45_000_000
+            width >= 2560 || height >= 1440 -> if (isHevc) 14_000_000 else 24_000_000
+            width >= 1920 || height >= 1080 -> if (isHevc) 8_000_000 else 14_000_000
+            width >= 1280 || height >= 720 -> if (isHevc) 5_000_000 else 8_000_000
+            else -> if (isHevc) 2_500_000 else 4_000_000
         }
         return when {
             fps <= 18 -> (base30 * 0.55f).toInt()
@@ -433,7 +487,8 @@ class AwaCameraEngine(
             val useCbr: Boolean,
             val useKeyLowLatency: Boolean,
             val useKeyLatencyZero: Boolean,
-            val useQtiLowLatency: Boolean
+            val useQtiLowLatency: Boolean,
+            val useBt709Tags: Boolean
         )
 
         val avcLevel = when {
@@ -452,24 +507,26 @@ class AwaCameraEngine(
 
         val attempts = if (config.isHevc) {
             listOf(
-                Attempt("HEVC Main LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, true, true),
-                Attempt("HEVC Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, false, false),
-                Attempt("HEVC Main QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, true),
-                Attempt("HEVC Main Lat0-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, true, false),
-                Attempt("HEVC Main CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false),
-                Attempt("HEVC Main VBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, false, true, false, false),
-                Attempt("HEVC Default", null, null, false, false, false, false)
+                Attempt("HEVC Main LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, true, true, true),
+                Attempt("HEVC Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, true, false, false, true),
+                Attempt("HEVC Main QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, true, true),
+                Attempt("HEVC Main Lat0-CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, true, false, true),
+                Attempt("HEVC Main CBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false, true),
+                Attempt("HEVC Main CBR-NoColor", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, hevcLevel, true, false, false, false, false),
+                Attempt("HEVC Main VBR", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, false, true, false, false, false),
+                Attempt("HEVC Default", null, null, false, false, false, false, false)
             )
         } else {
             listOf(
-                Attempt("H.264 High LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, true, true),
-                Attempt("H.264 High LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, false, false),
-                Attempt("H.264 High QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, true),
-                Attempt("H.264 High Lat0-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, true, false),
-                Attempt("H.264 High CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false),
-                Attempt("H.264 High VBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null, false, true, false, false),
-                Attempt("H.264 Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileMain, avcLevel, true, true, false, false),
-                Attempt("H.264 Default", null, null, false, false, false, false)
+                Attempt("H.264 High LL+QTI-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, true, true, true),
+                Attempt("H.264 High LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, true, false, false, true),
+                Attempt("H.264 High QTI-LL-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, true, true),
+                Attempt("H.264 High Lat0-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, true, false, true),
+                Attempt("H.264 High CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false, true),
+                Attempt("H.264 High CBR-NoColor", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, avcLevel, true, false, false, false, false),
+                Attempt("H.264 High VBR", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null, false, true, false, false, false),
+                Attempt("H.264 Main LowLat-CBR", MediaCodecInfo.CodecProfileLevel.AVCProfileMain, avcLevel, true, true, false, false, false),
+                Attempt("H.264 Default", null, null, false, false, false, false, false)
             )
         }
 
@@ -488,7 +545,9 @@ class AwaCameraEngine(
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    // 2s GOP halves bitrate-starving IDR spikes while keeping joins instant
+                    // (RawStreamServer requests an immediate sync frame on every client connect).
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                     setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
                     setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
                     setInteger(
@@ -496,6 +555,12 @@ class AwaCameraEngine(
                         if (a.useCbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                         else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                     )
+                    if (a.useBt709Tags) {
+                        // Prevent Samsung/QCOM hybrid bt2020+bt470bg / full-vs-tv mismatch.
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     }
@@ -709,6 +774,14 @@ class AwaCameraEngine(
         // Disable EIS (video stabilization) — it adds 1-2 frames of crop/buffer latency.
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
 
+        // Apply highest-quality hardware ISP processing supported by this sensor.
+        caps.noiseReductionMode?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+        caps.edgeMode?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
+        caps.aberrationMode?.let { builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
+        caps.hotPixelMode?.let { builder.set(CaptureRequest.HOT_PIXEL_MODE, it) }
+        caps.shadingMode?.let { builder.set(CaptureRequest.SHADING_MODE, it) }
+        caps.antibandingMode?.let { builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it) }
+
         pickTargetFpsRange(caps, cfg.fps)?.let {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
         }
@@ -836,7 +909,7 @@ class AwaCameraEngine(
                                             val avgLag = if (statsLagCount > 0) statsLagSumMs / statsLagCount else -1.0
                                             Log.i(
                                                 "AWA-ENC",
-                                                "stats ${String.format("%.1f", fps)}fps ${bps / 1000}kbps encLag=${String.format("%.1f", avgLag)}ms"
+                                                "stats ${String.format("%.1f", fps)}fps ${bps / 1000}kbps encLag=${String.format("%.1f", avgLag)}ms dropped=${rawServer.droppedFrames.get()}"
                                             )
                                             lastEncLogNs = now
                                         }

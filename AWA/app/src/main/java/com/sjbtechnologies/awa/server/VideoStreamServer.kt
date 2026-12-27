@@ -63,7 +63,8 @@ object VideoStreamServer {
         val actual_bitrate_bps: Long = 0,
         val actual_fps: Float = 0f,
         val encoder_name: String = "",
-        val encoder_profile: String = ""
+        val encoder_profile: String = "",
+        val dropped_frames: Long = 0
     )
 
     @Serializable

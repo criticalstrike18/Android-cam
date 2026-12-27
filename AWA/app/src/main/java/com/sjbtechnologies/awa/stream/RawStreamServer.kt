@@ -10,6 +10,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency raw framed TCP video server (`awa-raw-v1`, default port 8555).
@@ -53,8 +54,8 @@ class RawStreamServer(
         const val FLAG_KEYFRAME: Byte = 0x02
         const val FLAG_ROTATION_CHANGED: Byte = 0x04
 
-        private const val MAX_QUEUED_FRAMES = 2
-        private const val SEND_BUFFER_BYTES = 256 * 1024
+        private const val MAX_QUEUED_FRAMES = 3
+        private const val SEND_BUFFER_BYTES = 1024 * 1024
         private val MAGIC = byteArrayOf('A'.code.toByte(), 'W'.code.toByte(), 'A'.code.toByte(), 'V'.code.toByte())
     }
 
@@ -77,6 +78,7 @@ class RawStreamServer(
 
     private val clients = CopyOnWriteArrayList<ClientSession>()
     val clientCount = AtomicInteger(0)
+    val droppedFrames = AtomicLong(0)
 
     val isRunning: Boolean
         get() = running.get()
@@ -296,8 +298,12 @@ class RawStreamServer(
                 }
                 if (queue.size >= MAX_QUEUED_FRAMES) {
                     // Slow client: drop stale queued frames and snap to the next keyframe.
+                    val before = queue.size
                     queue.removeIf { (it.flags.toInt() and FLAG_CONFIG.toInt()) == 0 }
+                    val removed = (before - queue.size).coerceAtLeast(0)
+                    if (removed > 0) droppedFrames.addAndGet(removed.toLong())
                     if (!isKey) {
+                        droppedFrames.incrementAndGet()
                         awaitingKeyframe = true
                         val now = System.nanoTime()
                         if (now - lastDropRequestNs > 500_000_000L) {
