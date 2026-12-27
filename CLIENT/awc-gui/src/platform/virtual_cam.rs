@@ -108,11 +108,17 @@ fn ensure_bundled_driver_installed() {
 
 impl VirtualCamera {
     pub fn new(width: u32, height: u32, fps: f64) -> Self {
-        let force_obs = std::env::var("AWC_VCAM_BACKEND")
-            .map(|v| v.eq_ignore_ascii_case("obs"))
-            .unwrap_or(false);
+        Self::new_with_backend(width, height, fps, None)
+    }
 
-        if !force_obs {
+    pub fn new_with_backend(width: u32, height: u32, fps: f64, backend_pref: Option<&str>) -> Self {
+        let env_pref = std::env::var("AWC_VCAM_BACKEND").ok();
+        let pref = backend_pref
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| env_pref.map(|s| s.trim().to_ascii_lowercase()))
+            .unwrap_or_else(|| "auto".to_string());
+
+        if pref != "obs" {
             match MfVirtualCamera::start() {
                 Ok(mf) => {
                     return Self {
@@ -122,6 +128,16 @@ impl VirtualCamera {
                     };
                 }
                 Err(e) => {
+                    if pref == "mf" {
+                        eprintln!(
+                            "[VirtualCam] Dedicated MF camera requested (--vcam mf) but unavailable ({e})."
+                        );
+                        return Self {
+                            backend: Backend::None,
+                            width,
+                            height,
+                        };
+                    }
                     println!(
                         "[VirtualCam] Dedicated MF camera unavailable ({e}); falling back to OBS Virtual Camera."
                     );

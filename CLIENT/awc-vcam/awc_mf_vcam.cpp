@@ -193,28 +193,61 @@ static void WriteNv12Frame(
         return;
     }
 
-    // Fast LUT-based nearest scale when app negotiates a different size from stream.
-    std::vector<uint32_t> xLutY(dstW);
-    for (uint32_t x = 0; x < dstW; x++) xLutY[x] = (uint32_t)(((uint64_t)x * srcW) / dstW);
-    uint32_t dstUvW = dstW / 2, srcUvW = srcW / 2;
-    std::vector<uint32_t> xLutUV(dstUvW);
-    for (uint32_t x = 0; x < dstUvW; x++) xLutUV[x] = (uint32_t)(((uint64_t)x * srcUvW) / dstUvW);
+    // Fixed-point bilinear scaler when app negotiates a different resolution than stream.
+    struct LutEntry { uint32_t i0, i1, w1; };
+    auto buildLut = [](uint32_t srcN, uint32_t dstN) {
+        std::vector<LutEntry> lut(dstN);
+        for (uint32_t i = 0; i < dstN; i++) {
+            double pos = ((double)i + 0.5) * (double)srcN / (double)dstN - 0.5;
+            if (pos < 0.0) pos = 0.0;
+            uint32_t i0 = (uint32_t)pos;
+            if (i0 >= srcN) i0 = srcN - 1;
+            uint32_t i1 = (i0 + 1 < srcN) ? (i0 + 1) : i0;
+            double frac = pos - (double)i0;
+            if (frac < 0.0) frac = 0.0;
+            if (frac > 1.0) frac = 1.0;
+            lut[i] = { i0, i1, (uint32_t)(frac * 256.0 + 0.5) };
+        }
+        return lut;
+    };
 
+    auto xLutY = buildLut(srcW, dstW);
+    auto yLutY = buildLut(srcH, dstH);
     for (uint32_t y = 0; y < dstH; y++) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * srcH) / dstH);
-        const uint8_t* sRow = srcY + (size_t)sy * srcW;
+        const auto& ry = yLutY[y];
+        uint32_t wy0 = 256 - ry.w1;
+        const uint8_t* r0 = srcY + (size_t)ry.i0 * srcW;
+        const uint8_t* r1 = srcY + (size_t)ry.i1 * srcW;
         uint8_t* dRow = dstY + (size_t)y * dstStride;
-        for (uint32_t x = 0; x < dstW; x++) dRow[x] = sRow[xLutY[x]];
+        for (uint32_t x = 0; x < dstW; x++) {
+            const auto& rx = xLutY[x];
+            uint32_t wx0 = 256 - rx.w1;
+            uint32_t top = r0[rx.i0] * wx0 + r0[rx.i1] * rx.w1;
+            uint32_t bot = r1[rx.i0] * wx0 + r1[rx.i1] * rx.w1;
+            dRow[x] = (uint8_t)((top * wy0 + bot * ry.w1 + 32768) >> 16);
+        }
     }
+
+    uint32_t dstUvW = dstW / 2, srcUvW = srcW / 2;
     uint32_t dstUvH = dstH / 2, srcUvH = srcH / 2;
+    auto xLutUV = buildLut(srcUvW, dstUvW);
+    auto yLutUV = buildLut(srcUvH, dstUvH);
     for (uint32_t y = 0; y < dstUvH; y++) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * srcUvH) / dstUvH);
-        const uint8_t* sRow = srcUV + (size_t)sy * srcW;
+        const auto& ry = yLutUV[y];
+        uint32_t wy0 = 256 - ry.w1;
+        const uint8_t* r0 = srcUV + (size_t)ry.i0 * srcW;
+        const uint8_t* r1 = srcUV + (size_t)ry.i1 * srcW;
         uint8_t* dRow = dstUV + (size_t)y * dstStride;
         for (uint32_t x = 0; x < dstUvW; x++) {
-            uint32_t sx = xLutUV[x] * 2;
-            dRow[x * 2] = sRow[sx];
-            dRow[x * 2 + 1] = sRow[sx + 1];
+            const auto& rx = xLutUV[x];
+            uint32_t wx0 = 256 - rx.w1;
+            uint32_t i0 = rx.i0 * 2, i1 = rx.i1 * 2;
+            uint32_t uTop = r0[i0] * wx0 + r0[i1] * rx.w1;
+            uint32_t uBot = r1[i0] * wx0 + r1[i1] * rx.w1;
+            uint32_t vTop = r0[i0 + 1] * wx0 + r0[i1 + 1] * rx.w1;
+            uint32_t vBot = r1[i0 + 1] * wx0 + r1[i1 + 1] * rx.w1;
+            dRow[x * 2] = (uint8_t)((uTop * wy0 + uBot * ry.w1 + 32768) >> 16);
+            dRow[x * 2 + 1] = (uint8_t)((vTop * wy0 + vBot * ry.w1 + 32768) >> 16);
         }
     }
 }
@@ -293,16 +326,20 @@ public:
         hr = MFCreateEventQueue(&_queue);
         if (FAILED(hr)) return hr;
 
-        IMFMediaType* types[3] = {};
-        const UINT32 resList[3][2] = { {1920, 1080}, {3840, 2160}, {1280, 720} };
-        for (int i = 0; i < 3; i++) {
+        // Landscape + portrait modes so rotated phones work upright in all MF apps.
+        const UINT32 resList[6][2] = {
+            {1920, 1080}, {3840, 2160}, {1280, 720},
+            {1080, 1920}, {2160, 3840}, {720, 1280}
+        };
+        IMFMediaType* types[6] = {};
+        for (int i = 0; i < 6; i++) {
             hr = MakeNv12Type(resList[i][0], resList[i][1], &types[i]);
             if (FAILED(hr)) {
-                for (int j = 0; j < 3; j++) SafeRelease(types[j]);
+                for (int j = 0; j < 6; j++) SafeRelease(types[j]);
                 return hr;
             }
         }
-        hr = MFCreateStreamDescriptor(id, 3, types, &_descriptor);
+        hr = MFCreateStreamDescriptor(id, 6, types, &_descriptor);
         if (SUCCEEDED(hr)) {
             IMFMediaTypeHandler* handler = nullptr;
             if (SUCCEEDED(_descriptor->GetMediaTypeHandler(&handler))) {
@@ -310,7 +347,7 @@ public:
                 handler->Release();
             }
         }
-        for (int i = 0; i < 3; i++) SafeRelease(types[i]);
+        for (int i = 0; i < 6; i++) SafeRelease(types[i]);
         return hr;
     }
 

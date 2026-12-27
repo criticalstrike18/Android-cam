@@ -1,6 +1,7 @@
 pub mod gpu_proc;
 pub mod mf;
 pub mod nvdec;
+pub mod nvvfx;
 pub mod pipeline;
 pub mod raw_client;
 pub mod rtsp;
@@ -15,9 +16,10 @@ use std::time::{Duration, Instant};
 use crate::core::config::{CAM_HEIGHT, CAM_WIDTH, RAW_PORT, RTSP_PORT};
 use crate::core::state::{PreviewFrame, SharedAppState, StreamStage};
 use crate::platform::virtual_cam::VirtualCamera;
-use crate::stream::gpu_proc::GpuVideoProcessor;
+use crate::stream::gpu_proc::{matte_dims_for, GpuVideoProcessor};
 use crate::stream::mf::MfRtspDecoder;
 use crate::stream::nvdec::{NvdecDecoder, VideoColorInfo};
+use crate::stream::nvvfx::{BlurMode, NvVfxMatte};
 use crate::stream::pipeline::{rotate_nv12, rotate_rgba, rotated_dims};
 use crate::stream::raw_client::{split_annexb_nalus, RawStreamSession};
 use crate::stream::rtsp::{is_keyframe_or_parameter, DecodeResult, DecoderHealth, InProcessRtspDecoder};
@@ -73,6 +75,13 @@ impl ActiveSession {
         match self {
             Self::Raw(r) => r.rotation_deg,
             Self::Rtsp(_) => 0, // Legacy RTSP rotates on Android OpenGlView
+        }
+    }
+
+    fn initial_dims(&self) -> (u32, u32) {
+        match self {
+            Self::Raw(r) if r.width > 0 && r.height > 0 => (r.width as u32, r.height as u32),
+            _ => (CAM_WIDTH, CAM_HEIGHT),
         }
     }
 
@@ -143,13 +152,22 @@ impl ActiveSession {
 }
 
 /// Hardware-first decoder:
-/// 1. Direct NVDEC (`nvcuvid.dll`) + D3D11 HLSL GPU rotate/scale/color (RTX 3050 / NVIDIA)
+/// 1. Direct NVDEC (`nvcuvid.dll`) + CUDA-D3D11 zero-copy interop + HLSL GPU
+///    rotate/scale/color + optional NVIDIA GreenScreen / Dual-Kawase blur
 /// 2. Optional Media Foundation HW experiment (`MF_ENABLE_HW=1`)
 /// 3. Software fallback (`openh264` / `rusty_h265`)
+///
+/// Field declaration order keeps `dec` dropped BEFORE `gpu` so CUDA graphics
+/// interop resources unregister while D3D11 textures are still alive.
 enum ActiveDecoder {
     Nvdec {
         dec: Box<NvdecDecoder>,
         gpu: Option<GpuVideoProcessor>,
+        matte: Option<NvVfxMatte>,
+        matte_failed: bool,
+        mask_bgr_buf: Vec<u8>,
+        mask_alpha_buf: Vec<u8>,
+        interop_active: bool,
         last_color: VideoColorInfo,
     },
     Hw(Box<MfRtspDecoder>),
@@ -161,6 +179,7 @@ struct DecodedOutput {
     already_processed: bool,
     dec_ms: f32,
     gpu_ms: f32,
+    blur_ms: f32,
 }
 
 fn preview_dims_for(out_w: u32, out_h: u32) -> (u32, u32) {
@@ -197,6 +216,11 @@ impl ActiveDecoder {
                     return Self::Nvdec {
                         dec: Box::new(dec),
                         gpu,
+                        matte: None,
+                        matte_failed: false,
+                        mask_bgr_buf: Vec::new(),
+                        mask_alpha_buf: Vec::new(),
+                        interop_active: false,
                         last_color: VideoColorInfo::default(),
                     };
                 }
@@ -241,6 +265,20 @@ impl ActiveDecoder {
         }
     }
 
+    fn interop_label(&self) -> &'static str {
+        match self {
+            Self::Nvdec { interop_active: true, .. } => "on",
+            Self::Nvdec { interop_active: false, .. } => "off",
+            _ => "n/a",
+        }
+    }
+
+    fn reset_blur_failure(&mut self) {
+        if let Self::Nvdec { matte_failed, .. } = self {
+            *matte_failed = false;
+        }
+    }
+
     fn set_parameter_sets(&mut self, sps_pps: &[Vec<u8>]) {
         match self {
             Self::Nvdec { dec, .. } => dec.prime(sps_pps),
@@ -264,85 +302,200 @@ impl ActiveDecoder {
         rot_deg: u16,
         vcam_w: u32,
         vcam_h: u32,
+        blur_mode: BlurMode,
+        blur_strength: f32,
         out_nv12: &mut Vec<u8>,
         out_rgba: &mut Vec<u8>,
         skip_output: bool,
     ) -> Result<Option<DecodedOutput>, String> {
         let t0 = Instant::now();
         match self {
-            Self::Nvdec { dec, gpu, last_color } => {
-                let frame_opt = dec.decode_annexb(nalu, pts_us, skip_output)?;
-                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                let frame = match frame_opt {
-                    Some(f) => f,
-                    None => return Ok(None),
-                };
-                *last_color = frame.color;
-                let (out_w, out_h) = rotated_dims(frame.width, frame.height, rot_deg);
-                if out_w != vcam_w || out_h != vcam_h {
-                    // Signal caller to rebuild virtual camera before copying a full frame.
-                    return Ok(Some(DecodedOutput {
-                        result: DecodeResult {
-                            src_w: frame.width,
-                            src_h: frame.height,
-                            prev_w: 0,
-                            prev_h: 0,
-                        },
-                        already_processed: true,
-                        dec_ms,
-                        gpu_ms: 0.0,
-                    }));
+            Self::Nvdec {
+                dec,
+                gpu,
+                matte,
+                matte_failed,
+                mask_bgr_buf,
+                mask_alpha_buf,
+                interop_active,
+                last_color,
+            } => {
+                // Attempt zero-copy VRAM decode via CUDA-D3D11 interop when available.
+                let mut src_info: Option<(u32, u32, VideoColorInfo)> = None;
+                let mut fallback_cpu_slice = false;
+                let mut dec_ms = 0.0f32;
+                let mut fallback_pic: Option<(i32, i32, u32, u32)> = None;
+
+                if gpu.is_some() && dec.has_interop() {
+                    let meta_opt = dec.decode_annexb_no_copy_meta(nalu, pts_us, skip_output)?;
+                    dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let (meta, pic_idx, prog) = match meta_opt {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    };
+                    *last_color = meta.color;
+                    let (out_w, out_h) = rotated_dims(meta.width, meta.height, rot_deg);
+                    if out_w != vcam_w || out_h != vcam_h {
+                        return Ok(Some(DecodedOutput {
+                            result: DecodeResult {
+                                src_w: meta.width,
+                                src_h: meta.height,
+                                prev_w: 0,
+                                prev_h: 0,
+                            },
+                            already_processed: true,
+                            dec_ms,
+                            gpu_ms: 0.0,
+                            blur_ms: 0.0,
+                        }));
+                    }
+
+                    let proc_gpu = gpu.as_mut().unwrap();
+                    if proc_gpu.src_dims() != Some((meta.width & !1, meta.height & !1)) {
+                        // Unregister old CUDA handles before D3D11 releases old textures.
+                        dec.unregister_d3d11();
+                    }
+                    let (tex_y_raw, tex_uv_raw) = proc_gpu.ensure_src_raw(meta.width, meta.height)?;
+                    match dec.copy_picture_to_d3d11(pic_idx, prog, meta.width, meta.height, tex_y_raw, tex_uv_raw) {
+                        Ok(()) => {
+                            *interop_active = true;
+                            src_info = Some((meta.width, meta.height, meta.color));
+                        }
+                        Err(e) => {
+                            eprintln!("[StreamWorker] CUDA-D3D11 interop unavailable ({e}); falling back to pinned D2H");
+                            *interop_active = false;
+                            fallback_pic = Some((pic_idx, prog, meta.width, meta.height));
+                        }
+                    }
+                } else {
+                    *interop_active = false;
+                    fallback_cpu_slice = true;
                 }
 
-                let tg = Instant::now();
+                if let Some((pic_idx, prog, fw, fh)) = fallback_pic {
+                    let nv12 = dec.copy_picture_to_host(pic_idx, prog, fw as usize, fh as usize)?;
+                    let proc_gpu = gpu.as_mut().unwrap();
+                    proc_gpu.upload_src_nv12(nv12, fw, fh)?;
+                    src_info = Some((fw, fh, *last_color));
+                } else if fallback_cpu_slice {
+                    let frame_opt = dec.decode_annexb(nalu, pts_us, skip_output)?;
+                    dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let frame = match frame_opt {
+                        Some(f) => f,
+                        None => return Ok(None),
+                    };
+                    *last_color = frame.color;
+                    let (out_w, out_h) = rotated_dims(frame.width, frame.height, rot_deg);
+                    if out_w != vcam_w || out_h != vcam_h {
+                        return Ok(Some(DecodedOutput {
+                            result: DecodeResult {
+                                src_w: frame.width,
+                                src_h: frame.height,
+                                prev_w: 0,
+                                prev_h: 0,
+                            },
+                            already_processed: true,
+                            dec_ms,
+                            gpu_ms: 0.0,
+                            blur_ms: 0.0,
+                        }));
+                    }
+                    if let Some(proc_gpu) = gpu.as_mut() {
+                        proc_gpu.upload_src_nv12(frame.nv12, frame.width, frame.height)?;
+                        src_info = Some((frame.width, frame.height, frame.color));
+                    } else {
+                        if out_nv12.len() != frame.nv12.len() {
+                            out_nv12.resize(frame.nv12.len(), 0);
+                        }
+                        out_nv12.copy_from_slice(frame.nv12);
+                        return Ok(Some(DecodedOutput {
+                            result: DecodeResult {
+                                src_w: frame.width,
+                                src_h: frame.height,
+                                prev_w: 0,
+                                prev_h: 0,
+                            },
+                            already_processed: false,
+                            dec_ms,
+                            gpu_ms: 0.0,
+                            blur_ms: 0.0,
+                        }));
+                    }
+                }
+
+                let (src_w, src_h, frame_color) = src_info.unwrap();
+                let (out_w, out_h) = rotated_dims(src_w, src_h, rot_deg);
                 let (prev_w, prev_h) = if !skip_output {
                     preview_dims_for(out_w, out_h)
                 } else {
                     (0, 0)
                 };
-                if let Some(proc_gpu) = gpu.as_mut() {
-                    proc_gpu.process_nv12(
-                        frame.nv12,
-                        frame.width,
-                        frame.height,
-                        out_w,
-                        out_h,
-                        prev_w,
-                        prev_h,
-                        rot_deg,
-                        frame.color,
-                        out_nv12,
-                        out_rgba,
-                        !skip_output,
-                    )?;
-                    let gpu_ms = tg.elapsed().as_secs_f32() * 1000.0;
-                    return Ok(Some(DecodedOutput {
-                        result: DecodeResult {
-                            src_w: frame.width,
-                            src_h: frame.height,
-                            prev_w,
-                            prev_h,
-                        },
-                        already_processed: true,
-                        dec_ms,
-                        gpu_ms,
-                    }));
+
+                let proc_gpu = gpu.as_mut().unwrap();
+                let mut blur_ms = 0.0f32;
+                let mut mask_dims: Option<(u32, u32)> = None;
+
+                if blur_mode != BlurMode::Off && blur_strength > 0.001 && !*matte_failed && !skip_output {
+                    let (mw, mh) = matte_dims_for(out_w, out_h);
+                    if matte.as_ref().map(|m| m.dims()) != Some((mw, mh)) {
+                        match NvVfxMatte::new(mw, mh) {
+                            Ok(m) => *matte = Some(m),
+                            Err(e) => {
+                                eprintln!(
+                                    "[Blur] Matte backend unavailable ({e}); continuing without blur."
+                                );
+                                *matte = None;
+                                *matte_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(m) = matte.as_mut() {
+                        let tb = Instant::now();
+                        match proc_gpu
+                            .render_mask_bgr(src_w, src_h, mw, mh, rot_deg, frame_color, mask_bgr_buf)
+                            .and_then(|_| m.compute_mask(mask_bgr_buf, mask_alpha_buf))
+                        {
+                            Ok(()) => {
+                                blur_ms = tb.elapsed().as_secs_f32() * 1000.0;
+                                mask_dims = Some((mw, mh));
+                            }
+                            Err(e) => {
+                                eprintln!("[Blur] Matte frame error ({e}); disabling blur for this session.");
+                                *matte = None;
+                                *matte_failed = true;
+                            }
+                        }
+                    }
                 }
-                // Fallback if D3D11 shader processor failed to init: copy NV12 and let caller rotate on CPU.
-                if out_nv12.len() != frame.nv12.len() {
-                    out_nv12.resize(frame.nv12.len(), 0);
-                }
-                out_nv12.copy_from_slice(frame.nv12);
+
+                let tg = Instant::now();
+                let mask_arg = mask_dims.map(|(mw, mh)| (mask_alpha_buf.as_slice(), mw, mh, blur_strength));
+                proc_gpu.process_from_src_gpu(
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                    prev_w,
+                    prev_h,
+                    rot_deg,
+                    frame_color,
+                    mask_arg,
+                    out_nv12,
+                    out_rgba,
+                    !skip_output,
+                )?;
+                let gpu_ms = tg.elapsed().as_secs_f32() * 1000.0;
                 Ok(Some(DecodedOutput {
                     result: DecodeResult {
-                        src_w: frame.width,
-                        src_h: frame.height,
-                        prev_w: 0,
-                        prev_h: 0,
+                        src_w,
+                        src_h,
+                        prev_w,
+                        prev_h,
                     },
-                    already_processed: false,
+                    already_processed: true,
                     dec_ms,
-                    gpu_ms: 0.0,
+                    gpu_ms,
+                    blur_ms,
                 }))
             }
             Self::Hw(mf) => {
@@ -354,6 +507,7 @@ impl ActiveDecoder {
                     already_processed: false,
                     dec_ms,
                     gpu_ms: 0.0,
+                    blur_ms: 0.0,
                 }))
             }
             Self::Sw(sw) => {
@@ -365,6 +519,7 @@ impl ActiveDecoder {
                     already_processed: false,
                     dec_ms,
                     gpu_ms: 0.0,
+                    blur_ms: 0.0,
                 }))
             }
         }
@@ -500,11 +655,9 @@ pub fn stream_worker(
     frames_counter: Arc<AtomicU64>,
     preview_tx: SyncSender<PreviewFrame>,
 ) {
-    let mut vcam = VirtualCamera::new(CAM_WIDTH, CAM_HEIGHT, 30.0);
-    let vcam_init = vcam.is_active();
-    if let Ok(mut s) = state.lock() {
-        s.virtual_cam_active = vcam_init;
-    }
+    // Defer virtual camera creation until the first AWAV session header reveals
+    // the exact upright `(w, h)` — eliminates the startup 1280x720 -> 4K double-open.
+    let mut vcam: Option<VirtualCamera> = None;
 
     let mut frame_count_period = 0u32;
     let mut last_fps_time = Instant::now();
@@ -514,6 +667,7 @@ pub fn stream_worker(
     let mut nv12_rot_buf = Vec::new();
     let mut rgba_rot_buf = Vec::new();
     let mut vcam_errors: u64 = 0;
+    let mut last_blur_mode = BlurMode::Off;
     // Race state lives across sessions: a racer started while session A served
     // is still adoptable after A breaks, instead of being discarded for a dial.
     let mut racer: Option<Racer> = None;
@@ -585,6 +739,18 @@ pub fn stream_worker(
 
         println!("[StreamWorker] Stream active. Initializing decoder for codec: {:?}...", session.codec());
 
+        if vcam.is_none() {
+            let (sw, sh) = session.initial_dims();
+            let (init_w, init_h) = rotated_dims(sw, sh, session.rotation_deg());
+            let vcam_pref = state.lock().unwrap().vcam_backend.clone();
+            let created = VirtualCamera::new_with_backend(init_w, init_h, 30.0, vcam_pref.as_deref());
+            let active = created.is_active();
+            if let Ok(mut s) = state.lock() {
+                s.virtual_cam_active = active;
+            }
+            vcam = Some(created);
+        }
+
         let mut decoder = ActiveDecoder::create(session.codec(), session.sps_pps());
 
         let mut serving_ip = phone_ip.clone();
@@ -597,13 +763,27 @@ pub fn stream_worker(
         let mut perf_frames = 0u32;
         let mut perf_dec_ms = 0.0f32;
         let mut perf_gpu_ms = 0.0f32;
+        let mut perf_blur_ms = 0.0f32;
         let mut perf_drop_stale = 0u64;
 
         while running.load(Ordering::SeqCst) {
-            let (connected_now, want_ip, want_gen) = {
+            let (connected_now, want_ip, want_gen, blur_mode_str, blur_strength) = {
                 let s = state.lock().unwrap();
-                (s.connected, s.phone_ip.clone(), s.switch_generation)
+                (
+                    s.connected,
+                    s.phone_ip.clone(),
+                    s.switch_generation,
+                    s.blur_mode.clone(),
+                    s.blur_strength,
+                )
             };
+            let blur_mode = BlurMode::parse(&blur_mode_str).unwrap_or(BlurMode::Off);
+            if blur_mode != last_blur_mode {
+                if blur_mode != BlurMode::Off {
+                    decoder.reset_blur_failure();
+                }
+                last_blur_mode = blur_mode;
+            }
             if !connected_now {
                 racer = None;
                 set_stream_stage(&state, StreamStage::Idle);
@@ -659,8 +839,9 @@ pub fn stream_worker(
                                 if let Ok(mut s) = state.lock() {
                                     s.last_cutover_gap_ms = gap_ms;
                                 }
+                                let vc = vcam.as_ref().unwrap();
                                 println!("[StreamWorker] cutover to {} complete: gap {}ms, codec {:?}, vcam stays {}x{}",
-                                    new_ip, gap_ms, session.codec(), vcam.width, vcam.height);
+                                    new_ip, gap_ms, session.codec(), vc.width, vc.height);
                             }
                             // Else superseded mid-race: drop.
                         }
@@ -726,9 +907,10 @@ pub fn stream_worker(
                 }
                 Ok(Some(IncomingChunk::Nalu(nalu))) => {
                     last_frame_received = Instant::now();
+                    let vc = vcam.as_mut().unwrap();
                     let is_raw = matches!(session, ActiveSession::Raw(_));
                     let is_backlog = session.has_backlog();
-                    let catchup_skip = is_raw && session.pending_bytes() > live_edge_bytes(vcam.width, vcam.height);
+                    let catchup_skip = is_raw && session.pending_bytes() > live_edge_bytes(vc.width, vc.height);
                     let is_key = session.is_key_or_param(&nalu);
 
                     // Drop initial stale backlog packets until first clean keyframe at live edge
@@ -748,7 +930,7 @@ pub fn stream_worker(
                     }
 
                     let rot_deg = session.rotation_deg();
-                    let (dec_target_w, dec_target_h) = rotated_dims(vcam.width, vcam.height, rot_deg);
+                    let (dec_target_w, dec_target_h) = rotated_dims(vc.width, vc.height, rot_deg);
                     let skip_output = is_backlog || catchup_skip;
                     if catchup_skip {
                         perf_drop_stale += 1;
@@ -758,8 +940,10 @@ pub fn stream_worker(
                         &nalu,
                         session.last_pts_us(),
                         rot_deg,
-                        vcam.width,
-                        vcam.height,
+                        vc.width,
+                        vc.height,
+                        blur_mode,
+                        blur_strength,
                         &mut nv12_buf,
                         &mut rgba_buf,
                         skip_output,
@@ -768,15 +952,16 @@ pub fn stream_worker(
                             let res = decoded.result;
                             perf_dec_ms += decoded.dec_ms;
                             perf_gpu_ms += decoded.gpu_ms;
+                            perf_blur_ms += decoded.blur_ms;
                             perf_frames += 1;
                             let (out_w, out_h) = rotated_dims(res.src_w, res.src_h, rot_deg);
                             // The virtual camera publishes at the stream's native (rotated)
                             // resolution. When the source or rotation changes, rebuild it so
                             // consumers receive upright full-resolution frames.
-                            if out_w != vcam.width || out_h != vcam.height {
-                                vcam.recreate(out_w, out_h, 30.0);
+                            if out_w != vc.width || out_h != vc.height {
+                                vc.recreate(out_w, out_h, 30.0);
                                 if let Ok(mut s) = state.lock() {
-                                    s.virtual_cam_active = vcam.is_active();
+                                    s.virtual_cam_active = vc.is_active();
                                 }
                                 // Skip this transitional frame; buffers self-correct on next decode.
                                 continue;
@@ -821,7 +1006,7 @@ pub fn stream_worker(
                             }
                             // Publish to the virtual camera, and only count the
                             // frame as sent when that actually succeeded.
-                            match vcam.send_nv12(nv12_out) {
+                            match vc.send_nv12(nv12_out) {
                                 Ok(()) => {
                                     let total_f = frames_counter.fetch_add(1, Ordering::Relaxed) + 1;
                                     frame_count_period += 1;
@@ -848,12 +1033,14 @@ pub fn stream_worker(
                                         let n = perf_frames.max(1) as f32;
                                         let dt = last_perf_report.elapsed().as_secs_f32().max(0.001);
                                         println!(
-                                            "[Perf] backend={} vcam={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} drop_stale={} src={}x{} color={}",
+                                            "[Perf] backend={} interop={} vcam={} fps={:.1} dec_ms={:.2} gpu_ms={:.2} blur_ms={:.2} drop_stale={} src={}x{} color={}",
                                             decoder.backend_label(),
-                                            vcam.backend_name(),
+                                            decoder.interop_label(),
+                                            vc.backend_name(),
                                             perf_frames as f32 / dt,
                                             perf_dec_ms / n,
                                             perf_gpu_ms / n,
+                                            perf_blur_ms / n,
                                             perf_drop_stale,
                                             out_w,
                                             out_h,
@@ -863,6 +1050,7 @@ pub fn stream_worker(
                                         perf_frames = 0;
                                         perf_dec_ms = 0.0;
                                         perf_gpu_ms = 0.0;
+                                        perf_blur_ms = 0.0;
                                     }
                                 }
                                 Err(e) => {
@@ -907,8 +1095,10 @@ pub fn stream_worker(
     // stale or empty buffer after the stream stops. Sending a zero-length frame
     // was always a driver error and is no longer used as an implicit flush.
     if !nv12_buf.is_empty() {
-        if let Err(e) = vcam.send_nv12(&nv12_buf) {
-            eprintln!("[StreamWorker] Final virtual camera frame failed: {}", e);
+        if let Some(ref mut vc) = vcam {
+            if let Err(e) = vc.send_nv12(&nv12_buf) {
+                eprintln!("[StreamWorker] Final virtual camera frame failed: {}", e);
+            }
         }
     }
     if vcam_errors > 0 {

@@ -15,35 +15,54 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::core::config::DEFAULT_PHONE_IP;
+use crate::core::cli::{parse_cli_args, CliArgs};
+use crate::core::config::{DEFAULT_PHONE_IP, HTTP_PORT};
 use crate::core::state::SharedAppState;
 use crate::network::sync_worker;
+use crate::platform::adb::run_adb_forward;
 use crate::stream::stream_worker;
 use crate::ui::AwcApp;
 
-const HEADLESS_USAGE: &str = "\
+const CLI_USAGE: &str = "\
 AWC Desktop Client
 Usage:
-  awc-gui.exe [--headless] [--phone-ip <ip>] [--wifi-ip <ip>] [--mode usb|wifi>]
+  awc-gui.exe [options]
 
-Options:
-  --headless        Run without the GUI window: stream straight to the virtual
-                    camera with console status. Press Enter to stop.
-  --phone-ip <ip>   Phone endpoint (default 127.0.0.1 over ADB forwards).
-                    Use the phone's Wi-Fi address when unplugged.
-  --wifi-ip <ip>    Fallback address for USB<->Wi-Fi auto-failover.
-  --mode usb|wifi   Start on this transport (default usb).
-  --duration-secs N Stop automatically after N seconds (for scripts/tests).
+Mode options:
+  --headless              Stream straight to virtual camera without GUI window.
+  --status                Query phone /settings and /features as JSON and exit.
+  --set                   Apply phone settings flags and exit without streaming.
+  --duration-secs <N>     Stop headless streaming after N seconds.
+
+Transport options:
+  --mode usb|wifi         Transport mode (default usb; auto-runs adb forward).
+  --phone-ip <ip>         Phone endpoint (default 127.0.0.1 over ADB forward).
+  --wifi-ip <ip>          Fallback address for USB<->Wi-Fi failover.
+
+Phone control options:
+  --camera front|back     Select front or back sensor.
+  --res <preset|WxH>      480p, 720p, 1080p, 1440p, 4k, or WxH.
+  --fps <N>               Target frame rate (e.g. 15, 30).
+  --codec h264|h265       Encoder codec (default on phone: h265).
+  --rotation <mode>       auto, 0, 90, 180, or 270.
+  --zoom <float>          Digital zoom ratio.
+  --exposure <int>        Exposure compensation index.
+  --flash on|off          Torch / flash LED toggle.
+  --bitrate-kbps <int>    Bitrate override in kbps (0 = auto ladder).
+
+Desktop pipeline options:
+  --vcam auto|mf|obs      Virtual camera backend (default auto).
+  --blur off|auto|nvidia  Background blur matte backend (default off).
+  --blur-strength <0..1>  Dual-Kawase bokeh strength (default 0.65).
 ";
 
-/// Release builds set windows_subsystem=\"windows\", so there is no console.
+/// Release builds set windows_subsystem="windows", so there is no console.
 /// Attach to the launching terminal, or allocate one for double-click starts.
-/// Failures are ignored: without a console the status lines simply go nowhere.
 #[cfg(windows)]
 fn ensure_console() {
     unsafe {
         use windows::Win32::System::Console::{
-            ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole,
+            AllocConsole, AttachConsole, ATTACH_PARENT_PROCESS,
         };
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
             let _ = AllocConsole();
@@ -54,61 +73,125 @@ fn ensure_console() {
 #[cfg(not(windows))]
 fn ensure_console() {}
 
-fn print_usage() {
-    ensure_console();
-    println!("{HEADLESS_USAGE}");
-}
+fn resolve_endpoint(cli: &CliArgs) -> (String, String, String) {
+    let wifi_ip = cli
+        .wifi_ip
+        .clone()
+        .unwrap_or_else(|| SharedAppState::default().wifi_ip);
+    let mut mode = cli.mode.clone().unwrap_or_else(|| "usb".to_string());
+    let mut phone_ip = DEFAULT_PHONE_IP.to_string();
 
-fn run_headless(args: &[String]) -> eframe::Result<()> {
-    ensure_console();
-
-    // Minimal hand-rolled parsing: avoids a new CLI dependency for four flags.
-    let mut phone_ip: Option<String> = None;
-    let mut wifi_ip: Option<String> = None;
-    let mut mode: Option<String> = None;
-    let mut duration_secs: Option<u64> = None;
-    let mut it = args.iter().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--phone-ip" => phone_ip = it.next().cloned(),
-            "--wifi-ip" => wifi_ip = it.next().cloned(),
-            "--mode" => mode = it.next().cloned(),
-            "--duration-secs" => {
-                duration_secs = it.next().and_then(|v| v.parse::<u64>().ok());
-            }
-            "--headless" | "--help" => {}
-            other => eprintln!("[Headless] ignoring unknown argument: {other}"),
+    if mode == "wifi" {
+        phone_ip = wifi_ip.clone();
+    }
+    if let Some(ref ip) = cli.phone_ip {
+        phone_ip = ip.clone();
+        if cli.mode.is_none() && ip != DEFAULT_PHONE_IP {
+            mode = "wifi".to_string();
         }
     }
+    (phone_ip, wifi_ip, mode)
+}
 
-    let state = Arc::new(Mutex::new(SharedAppState::default()));
+fn ensure_usb_forward(mode: &str, phone_ip: &str) {
+    if mode == "usb" && phone_ip == DEFAULT_PHONE_IP {
+        match run_adb_forward() {
+            Ok(msg) => println!("[CLI] {msg}"),
+            Err(e) => eprintln!("[CLI] adb forward warning: {e}"),
+        }
+    }
+}
+
+fn http_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default()
+}
+
+fn apply_phone_settings_http(phone_ip: &str, cli: &CliArgs) -> Result<(), String> {
+    if !cli.has_phone_settings() {
+        return Ok(());
+    }
+    let url = format!("http://{phone_ip}:{HTTP_PORT}/settings");
+    let body = cli.to_settings_json();
+    let client = http_client();
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .map_err(|e| format!("POST {url} failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("POST {url} returned {code}: {text}"));
+    }
+    println!("[CLI] applied settings: {body}");
+    Ok(())
+}
+
+fn query_phone_status_http(phone_ip: &str) -> Result<serde_json::Value, String> {
+    let client = http_client();
+    let s_url = format!("http://{phone_ip}:{HTTP_PORT}/settings");
+    let settings: serde_json::Value = client
+        .get(&s_url)
+        .send()
+        .map_err(|e| format!("GET {s_url} failed: {e}"))?
+        .json()
+        .map_err(|e| format!("parse {s_url} failed: {e}"))?;
+    let f_url = format!("http://{phone_ip}:{HTTP_PORT}/features");
+    let features: serde_json::Value = client
+        .get(&f_url)
+        .send()
+        .ok()
+        .and_then(|r| r.json().ok())
+        .unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({
+        "settings": settings,
+        "features": features,
+    }))
+}
+
+fn seed_state(cli: &CliArgs) -> Arc<Mutex<SharedAppState>> {
+    let (phone_ip, wifi_ip, mode) = resolve_endpoint(cli);
+    let mut s = SharedAppState::default();
+    s.phone_ip = phone_ip;
+    s.wifi_ip = wifi_ip;
+    s.connection_mode = mode;
+    if let Some(ref vc) = cli.vcam {
+        s.vcam_backend = Some(vc.clone());
+    }
+    if let Some(blur) = cli.blur {
+        s.blur_mode = blur.as_str().to_string();
+    }
+    if let Some(bs) = cli.blur_strength {
+        s.blur_strength = bs;
+    }
+    Arc::new(Mutex::new(s))
+}
+
+fn run_headless(cli: &CliArgs) -> eframe::Result<()> {
+    let (phone_ip, _wifi_ip, mode) = resolve_endpoint(cli);
+    ensure_usb_forward(&mode, &phone_ip);
+    if cli.has_phone_settings() {
+        if let Err(e) = apply_phone_settings_http(&phone_ip, cli) {
+            eprintln!("[Headless] {e}");
+            std::process::exit(1);
+        }
+        // Brief settle so Camera2 opens at the newly requested dimensions before AWAV peek.
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let state = seed_state(cli);
     {
-        let mut s = state.lock().unwrap();
-        if let Some(w) = wifi_ip {
-            s.wifi_ip = w;
-        }
-        match mode.as_deref().map(str::to_lowercase).as_deref() {
-            Some("wifi") => {
-                s.phone_ip = s.wifi_ip.clone();
-                s.connection_mode = "wifi".to_string();
-            }
-            Some("usb") => {
-                s.connection_mode = "usb".to_string();
-            }
-            Some(other) => eprintln!("[Headless] ignoring unknown --mode: {other} (want usb|wifi)"),
-            None => {}
-        }
-        if let Some(ip) = phone_ip {
-            s.phone_ip = ip.clone();
-            // A non-loopback endpoint with no explicit mode means Wi-Fi transport:
-            // keep the sync worker from running USB/ADB upkeep against it.
-            if mode.is_none() && ip != DEFAULT_PHONE_IP {
-                s.connection_mode = "wifi".to_string();
-            }
-        }
+        let s = state.lock().unwrap();
         println!(
-            "[Headless] endpoint {} (mode {})",
-            s.phone_ip, s.connection_mode
+            "[Headless] endpoint {} (mode {}) blur={}({:.2}) vcam={}",
+            s.phone_ip,
+            s.connection_mode,
+            s.blur_mode,
+            s.blur_strength,
+            s.vcam_backend.as_deref().unwrap_or("auto"),
         );
     }
 
@@ -128,11 +211,6 @@ fn run_headless(args: &[String]) -> eframe::Result<()> {
         thread::spawn(move || sync_worker(s, r))
     };
 
-    // Enter (or stdin EOF) is the stop signal: no signal-handler dependency,
-    // and it works on a plain console in both debug and release builds.
-    // Only when stdin is interactive: piped/closed stdin reads EOF instantly,
-    // which would stop the stream before the first frame. Non-interactive runs
-    // rely on --duration-secs or process kill instead.
     if std::io::stdin().is_terminal() {
         let r = running.clone();
         thread::spawn(move || {
@@ -157,7 +235,7 @@ fn run_headless(args: &[String]) -> eframe::Result<()> {
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(d) = duration_secs {
+        if let Some(d) = cli.duration_secs {
             if t0.elapsed() >= Duration::from_secs(d) {
                 println!("[Headless] duration limit ({}s) reached.", d);
                 break;
@@ -167,7 +245,7 @@ fn run_headless(args: &[String]) -> eframe::Result<()> {
             last_status = Instant::now();
             if let Ok(s) = state.lock() {
                 println!(
-                    "[Headless] t={:>4}s connected={} mode={} vcam={} fps={:>5.1} vcam_frames={} preview={} src={}x{}",
+                    "[Headless] t={:>4}s connected={} mode={} vcam={} fps={:>5.1} vcam_frames={} preview={} src={}x{} blur={}",
                     t0.elapsed().as_secs(),
                     s.connected,
                     s.connection_mode,
@@ -177,6 +255,7 @@ fn run_headless(args: &[String]) -> eframe::Result<()> {
                     preview_frames,
                     s.source_w,
                     s.source_h,
+                    s.blur_mode,
                 );
             }
         }
@@ -196,15 +275,62 @@ fn run_headless(args: &[String]) -> eframe::Result<()> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help") {
-        print_usage();
+    let is_cli = args.len() > 1;
+    if is_cli {
+        ensure_console();
+    }
+
+    let cli = match parse_cli_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[CLI] error: {e}\n{CLI_USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    if cli.help {
+        println!("{CLI_USAGE}");
         return Ok(());
     }
-    if args.iter().any(|a| a == "--headless") {
-        return run_headless(&args);
+
+    if cli.status || cli.set_only {
+        let (phone_ip, _wifi_ip, mode) = resolve_endpoint(&cli);
+        ensure_usb_forward(&mode, &phone_ip);
+        if cli.set_only {
+            if !cli.has_phone_settings() {
+                eprintln!("[CLI] --set requires at least one phone setting flag");
+                std::process::exit(2);
+            }
+            if let Err(e) = apply_phone_settings_http(&phone_ip, &cli) {
+                eprintln!("[CLI] {e}");
+                std::process::exit(1);
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        match query_phone_status_http(&phone_ip) {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()));
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[CLI] {e}");
+                std::process::exit(1);
+            }
+        }
     }
+
+    if cli.headless {
+        return run_headless(&cli);
+    }
+
+    let (phone_ip, _wifi_ip, mode) = resolve_endpoint(&cli);
+    ensure_usb_forward(&mode, &phone_ip);
+    if cli.has_phone_settings() {
+        let _ = apply_phone_settings_http(&phone_ip, &cli);
+    }
+
     println!("=== Starting AWC Desktop Client (Pure Native Rust) ===");
-    let state = Arc::new(Mutex::new(SharedAppState::default()));
+    let state = seed_state(&cli);
     let running = Arc::new(AtomicBool::new(true));
     let frames_counter = Arc::new(AtomicU64::new(0));
 

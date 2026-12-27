@@ -32,7 +32,7 @@ object AwaStreamHost {
         val width: Int = 1280,
         val height: Int = 720,
         val fps: Int = 30,
-        val videoCodec: String = "h264",
+        val videoCodec: String = "h265",
         val bitrateKbps: Int = 0, // 0 = auto ladder
         val zoom: Float = 1.0f,
         val exposureIndex: Int = 0,
@@ -72,6 +72,8 @@ object AwaStreamHost {
     private var orientationListener: OrientationEventListener? = null
     private var recoveryJob: Job? = null
     private var recoveryAttempts = 0
+    private var idlePauseJob: Job? = null
+    @Volatile private var autoPaused = false
     @Volatile private var deviceOrientationDeg = 0
     @Volatile private var sensorOrientationDeg = 90
 
@@ -87,13 +89,21 @@ object AwaStreamHost {
                 onClientConnected = {
                     val count = rawServer?.clientCount?.get() ?: 0
                     _state.value = _state.value.copy(clientCount = count)
+                    cancelIdlePause()
+                    if (autoPaused && _state.value.streamRequested) {
+                        Log.i("AWA", "Client connected — waking camera from idle auto-pause")
+                        scope.launch { startStreaming() }
+                    }
                 },
                 onClientDisconnected = {
                     val count = rawServer?.clientCount?.get() ?: 0
                     _state.value = _state.value.copy(clientCount = count)
+                    maybeScheduleIdlePause()
                 },
                 onKeyframeNeeded = {
-                    engine?.requestSyncFrame()
+                    if (!autoPaused) {
+                        engine?.requestSyncFrame()
+                    }
                 }
             )
             rawServer = rs
@@ -107,6 +117,7 @@ object AwaStreamHost {
                         recoveryAttempts = 0
                         recoveryJob?.cancel()
                         recoveryJob = null
+                        autoPaused = false
                     }
                     _state.value = _state.value.copy(
                         isStreaming = running,
@@ -115,6 +126,9 @@ object AwaStreamHost {
                         encoderName = encName,
                         encoderProfile = encProfile
                     )
+                    if (running) {
+                        maybeScheduleIdlePause()
+                    }
                     scope.launch { VideoStreamServer.broadcastSettingsUpdate() }
                 },
                 onTelemetry = { fps, bps ->
@@ -122,6 +136,11 @@ object AwaStreamHost {
                 },
                 onPreviewActive = { active ->
                     _state.value = _state.value.copy(isPreviewActive = active)
+                    if (active) {
+                        cancelIdlePause()
+                    } else {
+                        maybeScheduleIdlePause()
+                    }
                 },
                 onFatalError = { reason ->
                     scheduleRecovery(reason)
@@ -302,11 +321,44 @@ object AwaStreamHost {
         }
     }
 
+    private fun cancelIdlePause() {
+        idlePauseJob?.cancel()
+        idlePauseJob = null
+    }
+
+    /**
+     * Stops Camera2 + Spectra ISP + MediaCodec after 10s when there are zero TCP
+     * clients and no on-device preview attached, dropping idle heat/power to ~0%
+     * without touching USB charging. Wakes immediately on client connect, preview
+     * attach, or `/control`.
+     */
+    private fun maybeScheduleIdlePause() {
+        val s = _state.value
+        val hasClients = (rawServer?.clientCount?.get() ?: 0) > 0
+        if (!s.streamRequested || !s.isStreaming || hasClients || s.isPreviewActive) {
+            cancelIdlePause()
+            return
+        }
+        if (idlePauseJob?.isActive == true) return
+        idlePauseJob = scope.launch {
+            delay(10_000L)
+            val now = _state.value
+            val stillClients = (rawServer?.clientCount?.get() ?: 0) > 0
+            if (now.streamRequested && now.isStreaming && !stillClients && !now.isPreviewActive) {
+                Log.i("AWA", "Idle auto-pause: 0 clients & preview off for 10s — pausing Camera2/ISP")
+                autoPaused = true
+                engine?.stop()
+            }
+        }
+    }
+
     fun startStreaming() {
         val app = appContext ?: return
         val eng = engine ?: return
+        cancelIdlePause()
         recoveryJob?.cancel()
         recoveryJob = null
+        autoPaused = false
         val s = _state.value
         val rotDeg = computeEffectiveRotationDeg(s.rotationMode, s.isFront)
         _state.value = s.copy(streamRequested = true, effectiveRotationDeg = rotDeg)
@@ -330,9 +382,11 @@ object AwaStreamHost {
     }
 
     fun stopStreaming() {
+        cancelIdlePause()
         recoveryJob?.cancel()
         recoveryJob = null
         recoveryAttempts = 0
+        autoPaused = false
         _state.value = _state.value.copy(streamRequested = false, isStreaming = false, isPreviewActive = false)
         engine?.stop()
         appContext?.let { StreamService.stop(it) }
@@ -348,7 +402,16 @@ object AwaStreamHost {
     }
 
     fun attachPreviewSurface(surface: Surface?) {
+        if (surface != null) {
+            cancelIdlePause()
+            if (autoPaused && _state.value.streamRequested) {
+                startStreaming()
+            }
+        }
         engine?.attachPreviewSurface(surface)
+        if (surface == null) {
+            maybeScheduleIdlePause()
+        }
     }
 
     fun tapToFocus(normX: Float, normY: Float) {

@@ -1,8 +1,10 @@
 //! D3D11 HLSL GPU video processor for rotation, 4-tap supersampled downscaling,
-//! color normalization (`pc`/BT.601 -> `tv`/BT.709 NV12), and preview RGBA8 output.
+//! color normalization (`pc`/BT.601 -> `tv`/BT.709 NV12), Dual-Kawase bokeh
+//! background blur compositing, and preview RGBA8 output.
 //!
 //! Runs on the NVIDIA DXGI adapter (`0x10DE`) when present so dual-GPU laptops
-//! stay off the integrated GPU, with pure CPU math helpers exposed for unit tests.
+//! stay off the integrated GPU and share VRAM directly with NVDEC via CUDA-D3D11
+//! graphics interop. Pure CPU math helpers remain exposed for unit tests.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -82,6 +84,16 @@ pub fn rotation_code(rot_deg: u16) -> u32 {
     }
 }
 
+/// Preferred input dimensions for `NvVfxMatte` (`AIGS_288x512` landscape / portrait).
+#[inline]
+pub fn matte_dims_for(out_w: u32, out_h: u32) -> (u32, u32) {
+    if out_w >= out_h {
+        (512, 288)
+    } else {
+        (288, 512)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ShaderParams {
@@ -92,13 +104,20 @@ struct ShaderParams {
     inv_out_w: f32,
     inv_out_h: f32,
     supersample: u32,
+    blur_offset: f32,
+    inv_mask_w: f32,
+    inv_mask_h: f32,
+    blur_mix: f32,
     _pad: u32,
 }
 
 const HLSL_SRC: &str = r#"
-Texture2D<float>  texY  : register(t0);
-Texture2D<float2> texUV : register(t1);
-SamplerState      samp  : register(s0);
+Texture2D<float>  texY    : register(t0);
+Texture2D<float2> texUV   : register(t1);
+Texture2D<float4> texFull : register(t2);
+Texture2D<float4> texBlur : register(t3);
+Texture2D<float>  texMask : register(t4);
+SamplerState      samp    : register(s0);
 
 cbuffer Params : register(b0) {
     uint  rotCode;
@@ -108,6 +127,10 @@ cbuffer Params : register(b0) {
     float invOutW;
     float invOutH;
     uint  supersample;
+    float blurOffset;
+    float invMaskW;
+    float invMaskH;
+    float blurMix;
     uint  _pad;
 };
 
@@ -163,22 +186,101 @@ float3 eval_rgb(float2 destUV) {
     return sample_rgb(map_uv(destUV));
 }
 
-float ps_nv12_y(VSOut i) : SV_Target {
-    float3 rgb = eval_rgb(i.uv);
+float rgb_to_y709(float3 rgb) {
     float y709 = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
     return saturate((16.0 + 219.0 * y709) / 255.0);
 }
 
-float2 ps_nv12_uv(VSOut i) : SV_Target {
-    float3 rgb = eval_rgb(i.uv);
+float2 rgb_to_uv709(float3 rgb) {
     float y709 = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
     float cb = (rgb.b - y709) / 1.8556;
     float cr = (rgb.r - y709) / 1.5748;
     return saturate(float2((128.0 + 224.0 * cb) / 255.0, (128.0 + 224.0 * cr) / 255.0));
 }
 
+float ps_nv12_y(VSOut i) : SV_Target {
+    return rgb_to_y709(eval_rgb(i.uv));
+}
+
+float2 ps_nv12_uv(VSOut i) : SV_Target {
+    return rgb_to_uv709(eval_rgb(i.uv));
+}
+
 float4 ps_preview_rgba(VSOut i) : SV_Target {
     return float4(eval_rgb(i.uv), 1.0);
+}
+
+float4 ps_src_rgb(VSOut i) : SV_Target {
+    return float4(eval_rgb(i.uv), 1.0);
+}
+
+float4 ps_mask_bgra(VSOut i) : SV_Target {
+    float3 rgb = eval_rgb(i.uv);
+    return float4(rgb.b, rgb.g, rgb.r, 1.0);
+}
+
+float4 ps_blur_down(VSOut i) : SV_Target {
+    float2 h = float2(invOutW, invOutH) * blurOffset;
+    float3 sum = texFull.SampleLevel(samp, i.uv, 0).rgb * 4.0;
+    sum += texFull.SampleLevel(samp, i.uv - h, 0).rgb;
+    sum += texFull.SampleLevel(samp, i.uv + h, 0).rgb;
+    sum += texFull.SampleLevel(samp, i.uv + float2(h.x, -h.y), 0).rgb;
+    sum += texFull.SampleLevel(samp, i.uv + float2(-h.x, h.y), 0).rgb;
+    return float4(sum * 0.125, 1.0);
+}
+
+float4 ps_blur_up(VSOut i) : SV_Target {
+    float2 hp = float2(invOutW, invOutH) * blurOffset;
+    float3 sum = 0.0;
+    sum += texBlur.SampleLevel(samp, i.uv + float2(-hp.x * 2.0, 0.0), 0).rgb;
+    sum += texBlur.SampleLevel(samp, i.uv + float2(-hp.x,  hp.y), 0).rgb * 2.0;
+    sum += texBlur.SampleLevel(samp, i.uv + float2(0.0,  hp.y * 2.0), 0).rgb;
+    sum += texBlur.SampleLevel(samp, i.uv + float2( hp.x,  hp.y), 0).rgb * 2.0;
+    sum += texBlur.SampleLevel(samp, i.uv + float2( hp.x * 2.0, 0.0), 0).rgb;
+    sum += texBlur.SampleLevel(samp, i.uv + float2( hp.x, -hp.y), 0).rgb * 2.0;
+    sum += texBlur.SampleLevel(samp, i.uv + float2(0.0, -hp.y * 2.0), 0).rgb;
+    sum += texBlur.SampleLevel(samp, i.uv + float2(-hp.x, -hp.y), 0).rgb * 2.0;
+    return float4(sum / 12.0, 1.0);
+}
+
+float sample_mask_soft(float2 uv) {
+    float2 d = float2(invMaskW * 0.75, invMaskH * 0.75);
+    float m = texMask.SampleLevel(samp, uv, 0) * 0.40;
+    m += texMask.SampleLevel(samp, uv + float2(-d.x, 0.0), 0) * 0.15;
+    m += texMask.SampleLevel(samp, uv + float2( d.x, 0.0), 0) * 0.15;
+    m += texMask.SampleLevel(samp, uv + float2(0.0, -d.y), 0) * 0.15;
+    m += texMask.SampleLevel(samp, uv + float2(0.0,  d.y), 0) * 0.15;
+    return smoothstep(0.18, 0.82, m);
+}
+
+float3 eval_comp_rgb(float2 uv) {
+    float3 fg;
+    if (supersample != 0) {
+        float2 d = float2(invOutW * 0.25, invOutH * 0.25);
+        fg = texFull.SampleLevel(samp, uv + float2(-d.x, -d.y), 0).rgb;
+        fg += texFull.SampleLevel(samp, uv + float2( d.x, -d.y), 0).rgb;
+        fg += texFull.SampleLevel(samp, uv + float2(-d.x,  d.y), 0).rgb;
+        fg += texFull.SampleLevel(samp, uv + float2( d.x,  d.y), 0).rgb;
+        fg *= 0.25;
+    } else {
+        fg = texFull.SampleLevel(samp, uv, 0).rgb;
+    }
+    float3 bg = texBlur.SampleLevel(samp, uv, 0).rgb;
+    float alpha = sample_mask_soft(uv);
+    float3 blurred = lerp(fg, bg, blurMix);
+    return lerp(blurred, fg, alpha);
+}
+
+float ps_comp_nv12_y(VSOut i) : SV_Target {
+    return rgb_to_y709(eval_comp_rgb(i.uv));
+}
+
+float2 ps_comp_nv12_uv(VSOut i) : SV_Target {
+    return rgb_to_uv709(eval_comp_rgb(i.uv));
+}
+
+float4 ps_comp_rgba(VSOut i) : SV_Target {
+    return float4(eval_comp_rgb(i.uv), 1.0);
 }
 "#;
 
@@ -210,6 +312,31 @@ struct RgbaTarget {
     stg: ID3D11Texture2D,
 }
 
+struct RgbSurf {
+    w: u32,
+    h: u32,
+    _tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    rtv: ID3D11RenderTargetView,
+}
+
+struct BlurPyramid {
+    out_w: u32,
+    out_h: u32,
+    full: RgbSurf,
+    half: RgbSurf,
+    qtr: RgbSurf,
+    eighth: RgbSurf,
+    sixteenth: RgbSurf,
+}
+
+struct MaskTex {
+    w: u32,
+    h: u32,
+    tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+
 pub struct GpuVideoProcessor {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -217,11 +344,21 @@ pub struct GpuVideoProcessor {
     ps_y: ID3D11PixelShader,
     ps_uv: ID3D11PixelShader,
     ps_rgba: ID3D11PixelShader,
+    ps_src_rgb: ID3D11PixelShader,
+    ps_mask_bgra: ID3D11PixelShader,
+    ps_blur_down: ID3D11PixelShader,
+    ps_blur_up: ID3D11PixelShader,
+    ps_comp_y: ID3D11PixelShader,
+    ps_comp_uv: ID3D11PixelShader,
+    ps_comp_rgba: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     cbuffer: ID3D11Buffer,
     src: Option<SrcTextures>,
     dst_nv12: Option<Nv12Targets>,
     dst_rgba: Option<RgbaTarget>,
+    mask_bgra_rt: Option<RgbaTarget>,
+    mask_tex: Option<MaskTex>,
+    blur_pyr: Option<BlurPyramid>,
     pub adapter_name: String,
 }
 
@@ -310,27 +447,74 @@ fn create_preferred_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext,
     }
 }
 
+fn create_ps(device: &ID3D11Device, entry: PCSTR, label: &str) -> Result<ID3D11PixelShader, String> {
+    let bin = compile_shader(entry, s!("ps_5_0"))?;
+    unsafe {
+        let mut ps_opt = None;
+        device
+            .CreatePixelShader(&bin, None, Some(&mut ps_opt))
+            .map_err(|e| format!("CreatePixelShader {label}: {e:?}"))?;
+        Ok(ps_opt.unwrap())
+    }
+}
+
+fn create_rgb_surf(device: &ID3D11Device, w: u32, h: u32) -> Result<RgbSurf, String> {
+    unsafe {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w.max(2),
+            Height: h.max(2),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex_opt = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+            .map_err(|e| format!("CreateTexture2D blur surf: {e:?}"))?;
+        let tex = tex_opt.unwrap();
+        let mut srv_opt = None;
+        device
+            .CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
+            .map_err(|e| format!("CreateSRV blur surf: {e:?}"))?;
+        let mut rtv_opt = None;
+        device
+            .CreateRenderTargetView(&tex, None, Some(&mut rtv_opt))
+            .map_err(|e| format!("CreateRTV blur surf: {e:?}"))?;
+        Ok(RgbSurf {
+            w: desc.Width,
+            h: desc.Height,
+            _tex: tex,
+            srv: srv_opt.unwrap(),
+            rtv: rtv_opt.unwrap(),
+        })
+    }
+}
+
 impl GpuVideoProcessor {
     pub fn new() -> Result<Self, String> {
         let (device, ctx, adapter_name) = create_preferred_d3d11_device()?;
         let vs_bin = compile_shader(s!("vs_main"), s!("vs_5_0"))?;
-        let ps_y_bin = compile_shader(s!("ps_nv12_y"), s!("ps_5_0"))?;
-        let ps_uv_bin = compile_shader(s!("ps_nv12_uv"), s!("ps_5_0"))?;
-        let ps_rgba_bin = compile_shader(s!("ps_preview_rgba"), s!("ps_5_0"))?;
 
         unsafe {
             let mut vs_opt = None;
-            device.CreateVertexShader(&vs_bin, None, Some(&mut vs_opt))
+            device
+                .CreateVertexShader(&vs_bin, None, Some(&mut vs_opt))
                 .map_err(|e| format!("CreateVertexShader: {e:?}"))?;
-            let mut ps_y_opt = None;
-            device.CreatePixelShader(&ps_y_bin, None, Some(&mut ps_y_opt))
-                .map_err(|e| format!("CreatePixelShader Y: {e:?}"))?;
-            let mut ps_uv_opt = None;
-            device.CreatePixelShader(&ps_uv_bin, None, Some(&mut ps_uv_opt))
-                .map_err(|e| format!("CreatePixelShader UV: {e:?}"))?;
-            let mut ps_rgba_opt = None;
-            device.CreatePixelShader(&ps_rgba_bin, None, Some(&mut ps_rgba_opt))
-                .map_err(|e| format!("CreatePixelShader RGBA: {e:?}"))?;
+
+            let ps_y = create_ps(&device, s!("ps_nv12_y"), "Y")?;
+            let ps_uv = create_ps(&device, s!("ps_nv12_uv"), "UV")?;
+            let ps_rgba = create_ps(&device, s!("ps_preview_rgba"), "RGBA")?;
+            let ps_src_rgb = create_ps(&device, s!("ps_src_rgb"), "SrcRGB")?;
+            let ps_mask_bgra = create_ps(&device, s!("ps_mask_bgra"), "MaskBGRA")?;
+            let ps_blur_down = create_ps(&device, s!("ps_blur_down"), "BlurDown")?;
+            let ps_blur_up = create_ps(&device, s!("ps_blur_up"), "BlurUp")?;
+            let ps_comp_y = create_ps(&device, s!("ps_comp_nv12_y"), "CompY")?;
+            let ps_comp_uv = create_ps(&device, s!("ps_comp_nv12_uv"), "CompUV")?;
+            let ps_comp_rgba = create_ps(&device, s!("ps_comp_rgba"), "CompRGBA")?;
 
             let samp_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -343,7 +527,8 @@ impl GpuVideoProcessor {
                 ..Default::default()
             };
             let mut samp_opt = None;
-            device.CreateSamplerState(&samp_desc, Some(&mut samp_opt))
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut samp_opt))
                 .map_err(|e| format!("CreateSamplerState: {e:?}"))?;
 
             let cb_desc = D3D11_BUFFER_DESC {
@@ -353,25 +538,76 @@ impl GpuVideoProcessor {
                 ..Default::default()
             };
             let mut cb_opt = None;
-            device.CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
                 .map_err(|e| format!("CreateBuffer: {e:?}"))?;
 
-            println!("[GpuProc] D3D11 HLSL pipeline ready on {adapter_name}");
+            println!("[GpuProc] D3D11 HLSL pipeline ready on {adapter_name} (Dual-Kawase blur compiled)");
             Ok(Self {
                 device,
                 ctx,
                 vs: vs_opt.unwrap(),
-                ps_y: ps_y_opt.unwrap(),
-                ps_uv: ps_uv_opt.unwrap(),
-                ps_rgba: ps_rgba_opt.unwrap(),
+                ps_y,
+                ps_uv,
+                ps_rgba,
+                ps_src_rgb,
+                ps_mask_bgra,
+                ps_blur_down,
+                ps_blur_up,
+                ps_comp_y,
+                ps_comp_uv,
+                ps_comp_rgba,
                 sampler: samp_opt.unwrap(),
                 cbuffer: cb_opt.unwrap(),
                 src: None,
                 dst_nv12: None,
                 dst_rgba: None,
+                mask_bgra_rt: None,
+                mask_tex: None,
+                blur_pyr: None,
                 adapter_name,
             })
         }
+    }
+
+    pub fn src_dims(&self) -> Option<(u32, u32)> {
+        self.src.as_ref().map(|s| (s.w, s.h))
+    }
+
+    /// Ensures the source NV12 GPU textures exist at `(w, h)` and returns their raw
+    /// `ID3D11Texture2D*` pointers for CUDA-D3D11 graphics interop registration.
+    /// Caller must unregister any previous CUDA bindings before triggering a resize.
+    pub fn ensure_src_raw(&mut self, w: u32, h: u32) -> Result<(*mut c_void, *mut c_void), String> {
+        let w = w & !1;
+        let h = h & !1;
+        self.ensure_src(w, h)?;
+        let src = self.src.as_ref().unwrap();
+        Ok((src.tex_y.as_raw(), src.tex_uv.as_raw()))
+    }
+
+    /// Uploads a CPU-resident packed NV12 frame into the source GPU textures.
+    pub fn upload_src_nv12(&mut self, src_nv12: &[u8], src_w: u32, src_h: u32) -> Result<(), String> {
+        let src_w = src_w & !1;
+        let src_h = src_h & !1;
+        let y_bytes = (src_w * src_h) as usize;
+        if src_nv12.len() < y_bytes * 3 / 2 {
+            return Err("source NV12 buffer too short".into());
+        }
+        self.ensure_src(src_w, src_h)?;
+        unsafe {
+            let src = self.src.as_ref().unwrap();
+            self.ctx
+                .UpdateSubresource(&src.tex_y, 0, None, src_nv12.as_ptr() as *const c_void, src_w, 0);
+            self.ctx.UpdateSubresource(
+                &src.tex_uv,
+                0,
+                None,
+                src_nv12.as_ptr().add(y_bytes) as *const c_void,
+                src_w,
+                0,
+            );
+        }
+        Ok(())
     }
 
     fn ensure_src(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -392,11 +628,13 @@ impl GpuVideoProcessor {
                     ..Default::default()
                 };
                 let mut tex_opt = None;
-                self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex_opt))
                     .map_err(|e| format!("CreateTexture2D src: {e:?}"))?;
                 let tex = tex_opt.unwrap();
                 let mut srv_opt = None;
-                self.device.CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
+                self.device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
                     .map_err(|e| format!("CreateSRV src: {e:?}"))?;
                 Ok((tex, srv_opt.unwrap()))
             };
@@ -425,11 +663,13 @@ impl GpuVideoProcessor {
                     ..Default::default()
                 };
                 let mut rt_opt = None;
-                self.device.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))
+                self.device
+                    .CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))
                     .map_err(|e| format!("CreateTexture2D rt: {e:?}"))?;
                 let rt = rt_opt.unwrap();
                 let mut rtv_opt = None;
-                self.device.CreateRenderTargetView(&rt, None, Some(&mut rtv_opt))
+                self.device
+                    .CreateRenderTargetView(&rt, None, Some(&mut rtv_opt))
                     .map_err(|e| format!("CreateRTV: {e:?}"))?;
 
                 let stg_desc = D3D11_TEXTURE2D_DESC {
@@ -439,7 +679,8 @@ impl GpuVideoProcessor {
                     ..rt_desc
                 };
                 let mut stg_opt = None;
-                self.device.CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
+                self.device
+                    .CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
                     .map_err(|e| format!("CreateTexture2D staging: {e:?}"))?;
                 Ok((rt, rtv_opt.unwrap(), stg_opt.unwrap()))
             };
@@ -450,10 +691,7 @@ impl GpuVideoProcessor {
         }
     }
 
-    fn ensure_dst_rgba(&mut self, w: u32, h: u32) -> Result<(), String> {
-        if self.dst_rgba.as_ref().map(|d| d.w == w && d.h == h).unwrap_or(false) {
-            return Ok(());
-        }
+    fn make_rgba_target(&self, w: u32, h: u32) -> Result<RgbaTarget, String> {
         unsafe {
             let rt_desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -467,11 +705,13 @@ impl GpuVideoProcessor {
                 ..Default::default()
             };
             let mut rt_opt = None;
-            self.device.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))
                 .map_err(|e| format!("CreateTexture2D rgba rt: {e:?}"))?;
             let rt = rt_opt.unwrap();
             let mut rtv_opt = None;
-            self.device.CreateRenderTargetView(&rt, None, Some(&mut rtv_opt))
+            self.device
+                .CreateRenderTargetView(&rt, None, Some(&mut rtv_opt))
                 .map_err(|e| format!("CreateRTV rgba: {e:?}"))?;
             let stg_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -480,15 +720,506 @@ impl GpuVideoProcessor {
                 ..rt_desc
             };
             let mut stg_opt = None;
-            self.device.CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
+            self.device
+                .CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
                 .map_err(|e| format!("CreateTexture2D rgba staging: {e:?}"))?;
-            self.dst_rgba = Some(RgbaTarget { w, h, rt, rtv: rtv_opt.unwrap(), stg: stg_opt.unwrap() });
+            Ok(RgbaTarget { w, h, rt, rtv: rtv_opt.unwrap(), stg: stg_opt.unwrap() })
+        }
+    }
+
+    fn ensure_dst_rgba(&mut self, w: u32, h: u32) -> Result<(), String> {
+        if self.dst_rgba.as_ref().map(|d| d.w == w && d.h == h).unwrap_or(false) {
+            return Ok(());
+        }
+        self.dst_rgba = Some(self.make_rgba_target(w, h)?);
+        Ok(())
+    }
+
+    fn ensure_mask_bgra_rt(&mut self, w: u32, h: u32) -> Result<(), String> {
+        if self.mask_bgra_rt.as_ref().map(|d| d.w == w && d.h == h).unwrap_or(false) {
+            return Ok(());
+        }
+        self.mask_bgra_rt = Some(self.make_rgba_target(w, h)?);
+        Ok(())
+    }
+
+    fn ensure_mask_tex(&mut self, w: u32, h: u32) -> Result<(), String> {
+        if self.mask_tex.as_ref().map(|m| m.w == w && m.h == h).unwrap_or(false) {
+            return Ok(());
+        }
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut tex_opt = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D mask: {e:?}"))?;
+            let tex = tex_opt.unwrap();
+            let mut srv_opt = None;
+            self.device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
+                .map_err(|e| format!("CreateSRV mask: {e:?}"))?;
+            self.mask_tex = Some(MaskTex { w, h, tex, srv: srv_opt.unwrap() });
             Ok(())
         }
     }
 
-    /// Runs GPU rotation, supersampled downscaling, and BT.601/full -> BT.709/limited
-    /// color normalization into packed NV12 (`out_nv12`) and optional preview RGBA8 (`out_rgba`).
+    fn ensure_blur_pyramid(&mut self, out_w: u32, out_h: u32) -> Result<(), String> {
+        if self.blur_pyr.as_ref().map(|p| p.out_w == out_w && p.out_h == out_h).unwrap_or(false) {
+            return Ok(());
+        }
+        let full = create_rgb_surf(&self.device, out_w, out_h)?;
+        let half = create_rgb_surf(&self.device, out_w / 2, out_h / 2)?;
+        let qtr = create_rgb_surf(&self.device, out_w / 4, out_h / 4)?;
+        let eighth = create_rgb_surf(&self.device, out_w / 8, out_h / 8)?;
+        let sixteenth = create_rgb_surf(&self.device, out_w / 16, out_h / 16)?;
+        self.blur_pyr = Some(BlurPyramid { out_w, out_h, full, half, qtr, eighth, sixteenth });
+        Ok(())
+    }
+
+    unsafe fn unbind_srvs(&self) {
+        let none_srvs: [Option<ID3D11ShaderResourceView>; 5] = [None, None, None, None, None];
+        self.ctx.PSSetShaderResources(0, Some(&none_srvs));
+    }
+
+    /// Renders an upright, color-normalized, supersampled `mask_w x mask_h` BGR8
+    /// buffer from the already-populated GPU source NV12 textures for `NvVfxMatte`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_mask_bgr(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        mask_w: u32,
+        mask_h: u32,
+        rot_deg: u16,
+        color: VideoColorInfo,
+        out_bgr: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if src_w == 0 || src_h == 0 || mask_w == 0 || mask_h == 0 {
+            return Err("invalid mask dimensions".into());
+        }
+        if self.src.as_ref().map(|s| s.w == (src_w & !1) && s.h == (src_h & !1)) != Some(true) {
+            return Err("source GPU textures not initialized for render_mask_bgr".into());
+        }
+        self.ensure_mask_bgra_rt(mask_w, mask_h)?;
+
+        let (kr, kb) = matrix_kr_kb(color.matrix_coefficients);
+        unsafe {
+            let src = self.src.as_ref().unwrap();
+            let mrt = self.mask_bgra_rt.as_ref().unwrap();
+
+            self.ctx.IASetInputLayout(None);
+            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs, None);
+            let srvs = [Some(src.srv_y.clone()), Some(src.srv_uv.clone())];
+            self.ctx.PSSetShaderResources(0, Some(&srvs));
+            let samps = [Some(self.sampler.clone())];
+            self.ctx.PSSetSamplers(0, Some(&samps));
+            let cbs = [Some(self.cbuffer.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let params = ShaderParams {
+                rot_code: rotation_code(rot_deg),
+                full_range: color.full_range as u32,
+                kr,
+                kb,
+                inv_out_w: 1.0 / mask_w as f32,
+                inv_out_h: 1.0 / mask_h as f32,
+                supersample: 1,
+                blur_offset: 0.0,
+                inv_mask_w: 1.0 / mask_w as f32,
+                inv_mask_h: 1.0 / mask_h as f32,
+                blur_mix: 0.0,
+                _pad: 0,
+            };
+            self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &params as *const _ as *const c_void, 0, 0);
+            let vp = D3D11_VIEWPORT {
+                Width: mask_w as f32,
+                Height: mask_h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            };
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx.OMSetRenderTargets(Some(&[Some(mrt.rtv.clone())]), None);
+            self.ctx.PSSetShader(&self.ps_mask_bgra, None);
+            self.ctx.Draw(3, 0);
+            self.ctx.OMSetRenderTargets(None, None);
+            self.unbind_srvs();
+
+            self.ctx.CopyResource(&mrt.stg, &mrt.rt);
+
+            let needed = (mask_w * mask_h * 3) as usize;
+            if out_bgr.len() != needed {
+                out_bgr.resize(needed, 0);
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&mrt.stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging mask BGRA: {e:?}"))?;
+            let w_usize = mask_w as usize;
+            for row in 0..mask_h as usize {
+                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                let mut d_idx = row * w_usize * 3;
+                for col in 0..w_usize {
+                    let s_off = col * 4;
+                    out_bgr[d_idx] = *s_ptr.add(s_off);
+                    out_bgr[d_idx + 1] = *s_ptr.add(s_off + 1);
+                    out_bgr[d_idx + 2] = *s_ptr.add(s_off + 2);
+                    d_idx += 3;
+                }
+            }
+            self.ctx.Unmap(&mrt.stg, 0);
+            Ok(())
+        }
+    }
+
+    /// Processes frames already resident in `self.src` GPU textures (via CUDA-D3D11
+    /// interop or `upload_src_nv12`), optionally applying Dual-Kawase bokeh blur
+    /// masked by `mask` = `Some((alpha_a8, mask_w, mask_h, strength))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_from_src_gpu(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        prev_w: u32,
+        prev_h: u32,
+        rot_deg: u16,
+        color: VideoColorInfo,
+        mask: Option<(&[u8], u32, u32, f32)>,
+        out_nv12: &mut Vec<u8>,
+        out_rgba: &mut Vec<u8>,
+        emit_preview: bool,
+    ) -> Result<(), String> {
+        let src_w = src_w & !1;
+        let src_h = src_h & !1;
+        let out_w = out_w & !1;
+        let out_h = out_h & !1;
+        if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+            return Err("invalid zero dimensions for GpuVideoProcessor".into());
+        }
+        if self.src.as_ref().map(|s| s.w == src_w && s.h == src_h) != Some(true) {
+            return Err("source GPU textures not initialized at requested size".into());
+        }
+
+        self.ensure_dst_nv12(out_w, out_h)?;
+        let do_prev = emit_preview && prev_w > 0 && prev_h > 0;
+        if do_prev {
+            self.ensure_dst_rgba(prev_w, prev_h)?;
+        }
+
+        let active_mask = mask.and_then(|(bytes, mw, mh, strength)| {
+            let st = if strength.is_nan() { 0.0 } else { strength.clamp(0.0, 1.0) };
+            if mw > 0 && mh > 0 && st > 0.001 && bytes.len() >= (mw * mh) as usize {
+                Some((bytes, mw, mh, st))
+            } else {
+                None
+            }
+        });
+
+        if let Some((_, mw, mh, _)) = active_mask {
+            self.ensure_mask_tex(mw, mh)?;
+            self.ensure_blur_pyramid(out_w, out_h)?;
+        }
+
+        let (kr, kb) = matrix_kr_kb(color.matrix_coefficients);
+        let (eff_out_w, eff_out_h) = match rot_deg {
+            90 | 270 => (out_h, out_w),
+            _ => (out_w, out_h),
+        };
+        let ss_nv12 = (src_w as f32 / eff_out_w as f32 > 1.35 || src_h as f32 / eff_out_h as f32 > 1.35) as u32;
+
+        unsafe {
+            let src = self.src.as_ref().unwrap();
+            self.ctx.IASetInputLayout(None);
+            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs, None);
+            let samps = [Some(self.sampler.clone())];
+            self.ctx.PSSetSamplers(0, Some(&samps));
+            let cbs = [Some(self.cbuffer.clone())];
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+
+            let dst = self.dst_nv12.as_ref().unwrap();
+
+            if let Some((mask_bytes, mw, mh, blur_strength)) = active_mask {
+                let mtex = self.mask_tex.as_ref().unwrap();
+                self.ctx.UpdateSubresource(&mtex.tex, 0, None, mask_bytes.as_ptr() as *const c_void, mw, 0);
+
+                let pyr = self.blur_pyr.as_ref().unwrap();
+                let blur_offset = 0.5 + blur_strength * 1.75;
+                let blur_mix = (blur_strength * 4.0).clamp(0.0, 1.0);
+
+                // Render upright color-normalized full-res RGB scratch.
+                let p_full = ShaderParams {
+                    rot_code: rotation_code(rot_deg),
+                    full_range: color.full_range as u32,
+                    kr,
+                    kb,
+                    inv_out_w: 1.0 / out_w as f32,
+                    inv_out_h: 1.0 / out_h as f32,
+                    supersample: ss_nv12,
+                    blur_offset,
+                    inv_mask_w: 1.0 / mw as f32,
+                    inv_mask_h: 1.0 / mh as f32,
+                    blur_mix,
+                    _pad: 0,
+                };
+                self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p_full as *const _ as *const c_void, 0, 0);
+                self.unbind_srvs();
+                let srvs_yuv = [Some(src.srv_y.clone()), Some(src.srv_uv.clone())];
+                self.ctx.PSSetShaderResources(0, Some(&srvs_yuv));
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: pyr.full.w as f32,
+                    Height: pyr.full.h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(pyr.full.rtv.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_src_rgb, None);
+                self.ctx.Draw(3, 0);
+                self.ctx.OMSetRenderTargets(None, None);
+                self.unbind_srvs();
+
+                // Dual-Kawase downsample chain: full -> half -> qtr -> 8th -> 16th.
+                let run_down = |inp: &RgbSurf, outp: &RgbSurf| {
+                    let p = ShaderParams {
+                        inv_out_w: 1.0 / inp.w as f32,
+                        inv_out_h: 1.0 / inp.h as f32,
+                        ..p_full
+                    };
+                    self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p as *const _ as *const c_void, 0, 0);
+                    let srvs = [None, None, Some(inp.srv.clone())];
+                    self.ctx.PSSetShaderResources(0, Some(&srvs));
+                    self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: outp.w as f32,
+                        Height: outp.h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]));
+                    self.ctx.OMSetRenderTargets(Some(&[Some(outp.rtv.clone())]), None);
+                    self.ctx.PSSetShader(&self.ps_blur_down, None);
+                    self.ctx.Draw(3, 0);
+                    self.ctx.OMSetRenderTargets(None, None);
+                    self.unbind_srvs();
+                };
+                run_down(&pyr.full, &pyr.half);
+                run_down(&pyr.half, &pyr.qtr);
+                run_down(&pyr.qtr, &pyr.eighth);
+                run_down(&pyr.eighth, &pyr.sixteenth);
+
+                // Dual-Kawase upsample chain: 16th -> 8th -> qtr -> half.
+                let run_up = |inp: &RgbSurf, outp: &RgbSurf| {
+                    let p = ShaderParams {
+                        inv_out_w: 1.0 / inp.w as f32,
+                        inv_out_h: 1.0 / inp.h as f32,
+                        ..p_full
+                    };
+                    self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p as *const _ as *const c_void, 0, 0);
+                    let srvs = [None, None, None, Some(inp.srv.clone())];
+                    self.ctx.PSSetShaderResources(0, Some(&srvs));
+                    self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: outp.w as f32,
+                        Height: outp.h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]));
+                    self.ctx.OMSetRenderTargets(Some(&[Some(outp.rtv.clone())]), None);
+                    self.ctx.PSSetShader(&self.ps_blur_up, None);
+                    self.ctx.Draw(3, 0);
+                    self.ctx.OMSetRenderTargets(None, None);
+                    self.unbind_srvs();
+                };
+                run_up(&pyr.sixteenth, &pyr.eighth);
+                run_up(&pyr.eighth, &pyr.qtr);
+                run_up(&pyr.qtr, &pyr.half);
+
+                // Composite sharp foreground vs Dual-Kawase bokeh background.
+                let comp_srvs = [
+                    None,
+                    None,
+                    Some(pyr.full.srv.clone()),
+                    Some(pyr.half.srv.clone()),
+                    Some(mtex.srv.clone()),
+                ];
+                self.ctx.PSSetShaderResources(0, Some(&comp_srvs));
+
+                let p_comp_nv12 = ShaderParams {
+                    supersample: 0,
+                    ..p_full
+                };
+                self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p_comp_nv12 as *const _ as *const c_void, 0, 0);
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: out_w as f32,
+                    Height: out_h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_y.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_comp_y, None);
+                self.ctx.Draw(3, 0);
+
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: (out_w / 2) as f32,
+                    Height: (out_h / 2) as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_uv.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_comp_uv, None);
+                self.ctx.Draw(3, 0);
+
+                if do_prev {
+                    let prt = self.dst_rgba.as_ref().unwrap();
+                    let p_prev = ShaderParams {
+                        inv_out_w: 1.0 / prev_w as f32,
+                        inv_out_h: 1.0 / prev_h as f32,
+                        supersample: (out_w > prev_w || out_h > prev_h) as u32,
+                        ..p_full
+                    };
+                    self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &p_prev as *const _ as *const c_void, 0, 0);
+                    self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: prev_w as f32,
+                        Height: prev_h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]));
+                    self.ctx.OMSetRenderTargets(Some(&[Some(prt.rtv.clone())]), None);
+                    self.ctx.PSSetShader(&self.ps_comp_rgba, None);
+                    self.ctx.Draw(3, 0);
+                }
+                self.ctx.OMSetRenderTargets(None, None);
+                self.unbind_srvs();
+            } else {
+                // Fast zero-blur path.
+                let srvs = [Some(src.srv_y.clone()), Some(src.srv_uv.clone())];
+                self.ctx.PSSetShaderResources(0, Some(&srvs));
+
+                let params_y = ShaderParams {
+                    rot_code: rotation_code(rot_deg),
+                    full_range: color.full_range as u32,
+                    kr,
+                    kb,
+                    inv_out_w: 1.0 / out_w as f32,
+                    inv_out_h: 1.0 / out_h as f32,
+                    supersample: ss_nv12,
+                    blur_offset: 0.0,
+                    inv_mask_w: 1.0,
+                    inv_mask_h: 1.0,
+                    blur_mix: 0.0,
+                    _pad: 0,
+                };
+                self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &params_y as *const _ as *const c_void, 0, 0);
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: out_w as f32,
+                    Height: out_h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_y.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_y, None);
+                self.ctx.Draw(3, 0);
+
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: (out_w / 2) as f32,
+                    Height: (out_h / 2) as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_uv.clone())]), None);
+                self.ctx.PSSetShader(&self.ps_uv, None);
+                self.ctx.Draw(3, 0);
+
+                if do_prev {
+                    let prt = self.dst_rgba.as_ref().unwrap();
+                    let params_p = ShaderParams {
+                        inv_out_w: 1.0 / prev_w as f32,
+                        inv_out_h: 1.0 / prev_h as f32,
+                        supersample: 1,
+                        ..params_y
+                    };
+                    self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &params_p as *const _ as *const c_void, 0, 0);
+                    self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: prev_w as f32,
+                        Height: prev_h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]));
+                    self.ctx.OMSetRenderTargets(Some(&[Some(prt.rtv.clone())]), None);
+                    self.ctx.PSSetShader(&self.ps_rgba, None);
+                    self.ctx.Draw(3, 0);
+                }
+                self.ctx.OMSetRenderTargets(None, None);
+                self.unbind_srvs();
+            }
+
+            // Copy NV12 render targets -> staging and read back tightly packed.
+            self.ctx.CopyResource(&dst.stg_y, &dst.rt_y);
+            self.ctx.CopyResource(&dst.stg_uv, &dst.rt_uv);
+            if do_prev {
+                let prt = self.dst_rgba.as_ref().unwrap();
+                self.ctx.CopyResource(&prt.stg, &prt.rt);
+            }
+
+            let out_y_bytes = (out_w * out_h) as usize;
+            let total_nv12 = out_y_bytes * 3 / 2;
+            if out_nv12.len() != total_nv12 {
+                out_nv12.resize(total_nv12, 0);
+            }
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&dst.stg_y, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging Y: {e:?}"))?;
+            for row in 0..out_h as usize {
+                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                let d_off = row * out_w as usize;
+                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+            }
+            self.ctx.Unmap(&dst.stg_y, 0);
+
+            self.ctx
+                .Map(&dst.stg_uv, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging UV: {e:?}"))?;
+            for row in 0..(out_h / 2) as usize {
+                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                let d_off = out_y_bytes + row * out_w as usize;
+                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
+            }
+            self.ctx.Unmap(&dst.stg_uv, 0);
+
+            if do_prev {
+                let prt = self.dst_rgba.as_ref().unwrap();
+                let rgba_len = (prev_w * prev_h * 4) as usize;
+                if out_rgba.len() != rgba_len {
+                    out_rgba.resize(rgba_len, 0);
+                }
+                self.ctx
+                    .Map(&prt.stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map staging RGBA: {e:?}"))?;
+                let row_bytes = (prev_w * 4) as usize;
+                for row in 0..prev_h as usize {
+                    let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                    let d_off = row * row_bytes;
+                    ptr::copy_nonoverlapping(s_ptr, out_rgba.as_mut_ptr().add(d_off), row_bytes);
+                }
+                self.ctx.Unmap(&prt.stg, 0);
+            }
+
+            Ok(())
+        }
+    }
+
+    /// CPU-upload convenience wrapper (used when CUDA-D3D11 interop is unavailable).
     #[allow(clippy::too_many_arguments)]
     pub fn process_nv12(
         &mut self,
@@ -505,157 +1236,20 @@ impl GpuVideoProcessor {
         out_rgba: &mut Vec<u8>,
         emit_preview: bool,
     ) -> Result<(), String> {
-        let src_w = src_w & !1;
-        let src_h = src_h & !1;
-        let out_w = out_w & !1;
-        let out_h = out_h & !1;
-        if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
-            return Err("invalid zero dimensions for GpuVideoProcessor".into());
-        }
-        let y_bytes = (src_w * src_h) as usize;
-        if src_nv12.len() < y_bytes * 3 / 2 {
-            return Err("source NV12 buffer too short".into());
-        }
-
-        self.ensure_src(src_w, src_h)?;
-        self.ensure_dst_nv12(out_w, out_h)?;
-        if emit_preview && prev_w > 0 && prev_h > 0 {
-            self.ensure_dst_rgba(prev_w, prev_h)?;
-        }
-
-        let (kr, kb) = matrix_kr_kb(color.matrix_coefficients);
-        let (eff_out_w, eff_out_h) = match rot_deg {
-            90 | 270 => (out_h, out_w),
-            _ => (out_w, out_h),
-        };
-        let ss_nv12 = (src_w as f32 / eff_out_w as f32 > 1.35 || src_h as f32 / eff_out_h as f32 > 1.35) as u32;
-
-        unsafe {
-            let src = self.src.as_ref().unwrap();
-            self.ctx.UpdateSubresource(&src.tex_y, 0, None, src_nv12.as_ptr() as *const c_void, src_w, 0);
-            self.ctx.UpdateSubresource(&src.tex_uv, 0, None, src_nv12.as_ptr().add(y_bytes) as *const c_void, src_w, 0);
-
-            self.ctx.IASetInputLayout(None);
-            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.ctx.VSSetShader(&self.vs, None);
-            let srvs = [Some(src.srv_y.clone()), Some(src.srv_uv.clone())];
-            self.ctx.PSSetShaderResources(0, Some(&srvs));
-            let samps = [Some(self.sampler.clone())];
-            self.ctx.PSSetSamplers(0, Some(&samps));
-            let cbs = [Some(self.cbuffer.clone())];
-            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
-
-            // Pass 1: NV12 Y plane
-            let dst = self.dst_nv12.as_ref().unwrap();
-            let params_y = ShaderParams {
-                rot_code: rotation_code(rot_deg),
-                full_range: color.full_range as u32,
-                kr,
-                kb,
-                inv_out_w: 1.0 / out_w as f32,
-                inv_out_h: 1.0 / out_h as f32,
-                supersample: ss_nv12,
-                _pad: 0,
-            };
-            self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &params_y as *const _ as *const c_void, 0, 0);
-            let vp_y = D3D11_VIEWPORT {
-                Width: out_w as f32,
-                Height: out_h as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            };
-            self.ctx.RSSetViewports(Some(&[vp_y]));
-            self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_y.clone())]), None);
-            self.ctx.PSSetShader(&self.ps_y, None);
-            self.ctx.Draw(3, 0);
-
-            // Pass 2: NV12 UV plane
-            let vp_uv = D3D11_VIEWPORT {
-                Width: (out_w / 2) as f32,
-                Height: (out_h / 2) as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            };
-            self.ctx.RSSetViewports(Some(&[vp_uv]));
-            self.ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_uv.clone())]), None);
-            self.ctx.PSSetShader(&self.ps_uv, None);
-            self.ctx.Draw(3, 0);
-
-            // Pass 3: Preview RGBA (always supersampled when downscaled)
-            let do_prev = emit_preview && prev_w > 0 && prev_h > 0;
-            if do_prev {
-                let prt = self.dst_rgba.as_ref().unwrap();
-                let params_p = ShaderParams {
-                    inv_out_w: 1.0 / prev_w as f32,
-                    inv_out_h: 1.0 / prev_h as f32,
-                    supersample: 1,
-                    ..params_y
-                };
-                self.ctx.UpdateSubresource(&self.cbuffer, 0, None, &params_p as *const _ as *const c_void, 0, 0);
-                let vp_p = D3D11_VIEWPORT {
-                    Width: prev_w as f32,
-                    Height: prev_h as f32,
-                    MaxDepth: 1.0,
-                    ..Default::default()
-                };
-                self.ctx.RSSetViewports(Some(&[vp_p]));
-                self.ctx.OMSetRenderTargets(Some(&[Some(prt.rtv.clone())]), None);
-                self.ctx.PSSetShader(&self.ps_rgba, None);
-                self.ctx.Draw(3, 0);
-            }
-
-            // Copy NV12 render targets -> staging and read back tightly packed.
-            self.ctx.OMSetRenderTargets(None, None);
-            self.ctx.CopyResource(&dst.stg_y, &dst.rt_y);
-            self.ctx.CopyResource(&dst.stg_uv, &dst.rt_uv);
-            if do_prev {
-                let prt = self.dst_rgba.as_ref().unwrap();
-                self.ctx.CopyResource(&prt.stg, &prt.rt);
-            }
-
-            let out_y_bytes = (out_w * out_h) as usize;
-            let total_nv12 = out_y_bytes * 3 / 2;
-            if out_nv12.len() != total_nv12 {
-                out_nv12.resize(total_nv12, 0);
-            }
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&dst.stg_y, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map staging Y: {e:?}"))?;
-            for row in 0..out_h as usize {
-                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let d_off = row * out_w as usize;
-                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
-            }
-            self.ctx.Unmap(&dst.stg_y, 0);
-
-            self.ctx.Map(&dst.stg_uv, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map staging UV: {e:?}"))?;
-            for row in 0..(out_h / 2) as usize {
-                let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let d_off = out_y_bytes + row * out_w as usize;
-                ptr::copy_nonoverlapping(s_ptr, out_nv12.as_mut_ptr().add(d_off), out_w as usize);
-            }
-            self.ctx.Unmap(&dst.stg_uv, 0);
-
-            if do_prev {
-                let prt = self.dst_rgba.as_ref().unwrap();
-                let rgba_len = (prev_w * prev_h * 4) as usize;
-                if out_rgba.len() != rgba_len {
-                    out_rgba.resize(rgba_len, 0);
-                }
-                self.ctx.Map(&prt.stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| format!("Map staging RGBA: {e:?}"))?;
-                let row_bytes = (prev_w * 4) as usize;
-                for row in 0..prev_h as usize {
-                    let s_ptr = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                    let d_off = row * row_bytes;
-                    ptr::copy_nonoverlapping(s_ptr, out_rgba.as_mut_ptr().add(d_off), row_bytes);
-                }
-                self.ctx.Unmap(&prt.stg, 0);
-            }
-
-            Ok(())
-        }
+        self.upload_src_nv12(src_nv12, src_w, src_h)?;
+        self.process_from_src_gpu(
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            prev_w,
+            prev_h,
+            rot_deg,
+            color,
+            None,
+            out_nv12,
+            out_rgba,
+            emit_preview,
+        )
     }
 }

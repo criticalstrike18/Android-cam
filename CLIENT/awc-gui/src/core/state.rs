@@ -134,6 +134,12 @@ pub struct SharedAppState {
     /// first frame published by the new one at cutover. The canary for handoff
     /// regressions: make-before-break should hold this near one frame interval.
     pub last_cutover_gap_ms: u64,
+    /// Background blur mode (`"off"`, `"auto"`, `"nvidia"`).
+    pub blur_mode: String,
+    /// Background bokeh strength in `[0.0, 1.0]`.
+    pub blur_strength: f32,
+    /// Optional virtual camera backend override (`None`/`"auto"`, `"mf"`, `"obs"`).
+    pub vcam_backend: Option<String>,
 }
 
 impl Default for SharedAppState {
@@ -171,6 +177,9 @@ impl Default for SharedAppState {
             stream_stage: StreamStage::Idle,
             switch_generation: 0,
             last_cutover_gap_ms: 0,
+            blur_mode: "off".to_string(),
+            blur_strength: 0.65,
+            vcam_backend: None,
         }
     }
 }

@@ -60,6 +60,8 @@ const CUDA_VIDEO_CREATE_PREFER_CUVID: u32 = 4;
 const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 4;
 const CU_MEMORYTYPE_HOST: c_int = 1;
 const CU_MEMORYTYPE_DEVICE: c_int = 2;
+const CU_MEMORYTYPE_ARRAY: c_int = 3;
+const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: c_uint = 2;
 const CUVID_PKT_TIMESTAMP: u32 = 0x02;
 const CUVID_PKT_ENDOFPICTURE: u32 = 0x08;
 
@@ -272,6 +274,11 @@ type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
 type FnCuMemcpy2D = unsafe extern "system" fn(*const CudaMemcpy2D) -> c_int;
 type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> c_int;
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuGfxRegD3D11 = unsafe extern "system" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int;
+type FnCuGfxUnreg = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuGfxMap = unsafe extern "system" fn(c_uint, *mut *mut c_void, *mut c_void) -> c_int;
+type FnCuGfxUnmap = unsafe extern "system" fn(c_uint, *mut *mut c_void, *mut c_void) -> c_int;
+type FnCuGfxSubArray = unsafe extern "system" fn(*mut *mut c_void, *mut c_void, c_uint, c_uint) -> c_int;
 
 type FnCuvidCreateParser =
     unsafe extern "system" fn(*mut *mut c_void, *mut CuvidParserParams) -> c_int;
@@ -297,6 +304,11 @@ struct NvApi {
     cu_memcpy_2d: FnCuMemcpy2D,
     cu_mem_host_alloc: Option<FnCuMemHostAlloc>,
     cu_mem_free_host: Option<FnCuMemFreeHost>,
+    cu_gfx_reg_d3d11: Option<FnCuGfxRegD3D11>,
+    cu_gfx_unreg: Option<FnCuGfxUnreg>,
+    cu_gfx_map: Option<FnCuGfxMap>,
+    cu_gfx_unmap: Option<FnCuGfxUnmap>,
+    cu_gfx_sub_array: Option<FnCuGfxSubArray>,
     cuvid_create_parser: FnCuvidCreateParser,
     cuvid_destroy_parser: FnCuvidDestroyParser,
     cuvid_parse_video_data: FnCuvidParseVideoData,
@@ -349,6 +361,11 @@ fn load_nv_api() -> Result<&'static NvApi, String> {
                 cu_memcpy_2d: sym!(cuda, s!("cuMemcpy2D_v2"), FnCuMemcpy2D),
                 cu_mem_host_alloc: opt_sym!(cuda, s!("cuMemHostAlloc"), FnCuMemHostAlloc),
                 cu_mem_free_host: opt_sym!(cuda, s!("cuMemFreeHost"), FnCuMemFreeHost),
+                cu_gfx_reg_d3d11: opt_sym!(cuda, s!("cuGraphicsD3D11RegisterResource"), FnCuGfxRegD3D11),
+                cu_gfx_unreg: opt_sym!(cuda, s!("cuGraphicsUnregisterResource"), FnCuGfxUnreg),
+                cu_gfx_map: opt_sym!(cuda, s!("cuGraphicsMapResources"), FnCuGfxMap),
+                cu_gfx_unmap: opt_sym!(cuda, s!("cuGraphicsUnmapResources"), FnCuGfxUnmap),
+                cu_gfx_sub_array: opt_sym!(cuda, s!("cuGraphicsSubResourceGetMappedArray"), FnCuGfxSubArray),
                 cuvid_create_parser: sym!(cuvid, s!("cuvidCreateVideoParser"), FnCuvidCreateParser),
                 cuvid_destroy_parser: sym!(cuvid, s!("cuvidDestroyVideoParser"), FnCuvidDestroyParser),
                 cuvid_parse_video_data: sym!(cuvid, s!("cuvidParseVideoData"), FnCuvidParseVideoData),
@@ -575,15 +592,30 @@ pub struct NvdecDecodedFrame<'a> {
     pub color: VideoColorInfo,
 }
 
+pub struct NvdecD3D11Meta {
+    pub width: u32,
+    pub height: u32,
+    pub color: VideoColorInfo,
+}
+
+struct RegisteredPair {
+    tex_y_raw: *mut c_void,
+    tex_uv_raw: *mut c_void,
+    res_y: *mut c_void,
+    res_uv: *mut c_void,
+}
+
 pub struct NvdecDecoder {
     api: &'static NvApi,
     ctx: *mut c_void,
     parser: *mut c_void,
     cb_state: Box<CallbackState>,
     host_buf: HostBuffer,
+    reg_pair: Option<RegisteredPair>,
     pub gpu_name: String,
     pub codec: RtspCodec,
     pub decode_errors: u64,
+    pub interop_failed: bool,
 }
 
 unsafe impl Send for NvdecDecoder {}
@@ -662,10 +694,261 @@ impl NvdecDecoder {
                 parser,
                 cb_state,
                 host_buf: HostBuffer::empty(),
+                reg_pair: None,
                 gpu_name,
                 codec,
                 decode_errors: 0,
+                interop_failed: false,
             })
+        }
+    }
+
+    pub fn has_interop(&self) -> bool {
+        !self.interop_failed
+            && self.api.cu_gfx_reg_d3d11.is_some()
+            && self.api.cu_gfx_unreg.is_some()
+            && self.api.cu_gfx_map.is_some()
+            && self.api.cu_gfx_unmap.is_some()
+            && self.api.cu_gfx_sub_array.is_some()
+    }
+
+    pub fn unregister_d3d11(&mut self) {
+        if let Some(pair) = self.reg_pair.take() {
+            unsafe {
+                if let (Ok(_g), Some(unreg)) = (CtxGuard::push(self.api, self.ctx), self.api.cu_gfx_unreg) {
+                    let _ = unreg(pair.res_y);
+                    let _ = unreg(pair.res_uv);
+                }
+            }
+        }
+    }
+
+    /// Zero-copy VRAM decode: copies decoded NV12 directly from NVDEC device memory
+    /// into registered D3D11 `R8_UNORM` (Y) and `R8G8_UNORM` (UV) textures via CUDA
+    /// graphics interop — avoiding the D2H + H2D PCIe roundtrip completely.
+    ///
+    /// Returns `Ok(Some(meta))` when written into the textures; caller ensures the
+    /// textures match `(meta.width, meta.height)` before invoking `copy_into`.
+    pub fn decode_annexb_no_copy_meta(
+        &mut self,
+        data: &[u8],
+        pts_us: u64,
+        skip_output: bool,
+    ) -> Result<Option<(NvdecD3D11Meta, i32, i32)>, String> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        unsafe {
+            let _g = CtxGuard::push(self.api, self.ctx)?;
+            self.cb_state.pending_disp.clear();
+            self.cb_state.last_error = None;
+
+            let mut pkt = CuvidSourceDataPacket {
+                flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
+                payload_size: data.len() as u32,
+                payload: data.as_ptr(),
+                timestamp: pts_us as i64,
+            };
+            let rc = (self.api.cuvid_parse_video_data)(self.parser, &mut pkt);
+            if rc != 0 {
+                self.decode_errors += 1;
+                return Err(format!("cuvidParseVideoData failed: rc={rc}"));
+            }
+            if let Some(err) = self.cb_state.last_error.take() {
+                self.decode_errors += 1;
+                return Err(err);
+            }
+            if skip_output || self.cb_state.pending_disp.is_empty() || self.cb_state.decoder.is_null() {
+                return Ok(None);
+            }
+            let latest = *self.cb_state.pending_disp.last().unwrap();
+            Ok(Some((
+                NvdecD3D11Meta {
+                    width: self.cb_state.display_w,
+                    height: self.cb_state.display_h,
+                    color: self.cb_state.color,
+                },
+                latest.picture_index,
+                latest.progressive_frame,
+            )))
+        }
+    }
+
+    pub fn copy_picture_to_d3d11(
+        &mut self,
+        pic_idx: i32,
+        progressive: i32,
+        w: u32,
+        h: u32,
+        tex_y_raw: *mut c_void,
+        tex_uv_raw: *mut c_void,
+    ) -> Result<(), String> {
+        if !self.has_interop() {
+            return Err("CUDA-D3D11 interop unavailable".into());
+        }
+        unsafe {
+            let _g = CtxGuard::push(self.api, self.ctx)?;
+            let reg_fn = self.api.cu_gfx_reg_d3d11.unwrap();
+            let map_fn = self.api.cu_gfx_map.unwrap();
+            let unmap_fn = self.api.cu_gfx_unmap.unwrap();
+            let sub_fn = self.api.cu_gfx_sub_array.unwrap();
+            let unreg_fn = self.api.cu_gfx_unreg.unwrap();
+
+            let need_reg = match &self.reg_pair {
+                Some(p) => p.tex_y_raw != tex_y_raw || p.tex_uv_raw != tex_uv_raw,
+                None => true,
+            };
+            if need_reg {
+                if let Some(old) = self.reg_pair.take() {
+                    let _ = unreg_fn(old.res_y);
+                    let _ = unreg_fn(old.res_uv);
+                }
+                let mut res_y: *mut c_void = ptr::null_mut();
+                let mut res_uv: *mut c_void = ptr::null_mut();
+                let r1 = reg_fn(&mut res_y, tex_y_raw, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD);
+                if r1 != 0 || res_y.is_null() {
+                    self.interop_failed = true;
+                    return Err(format!("cuGraphicsD3D11RegisterResource(Y) rc={r1}"));
+                }
+                let r2 = reg_fn(&mut res_uv, tex_uv_raw, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD);
+                if r2 != 0 || res_uv.is_null() {
+                    let _ = unreg_fn(res_y);
+                    self.interop_failed = true;
+                    return Err(format!("cuGraphicsD3D11RegisterResource(UV) rc={r2}"));
+                }
+                self.reg_pair = Some(RegisteredPair {
+                    tex_y_raw,
+                    tex_uv_raw,
+                    res_y,
+                    res_uv,
+                });
+            }
+
+            let pair = self.reg_pair.as_ref().unwrap();
+            let mut vpp = CuvidProcParams {
+                progressive_frame: progressive,
+                ..Default::default()
+            };
+            let mut dev_ptr: u64 = 0;
+            let mut pitch: c_uint = 0;
+            let rc_m = (self.api.cuvid_map_video_frame64)(
+                self.cb_state.decoder,
+                pic_idx,
+                &mut dev_ptr,
+                &mut pitch,
+                &mut vpp,
+            );
+            if rc_m != 0 {
+                return Err(format!("cuvidMapVideoFrame64 failed: rc={rc_m}"));
+            }
+
+            let mut resources = [pair.res_y, pair.res_uv];
+            let rc_map = map_fn(2, resources.as_mut_ptr(), ptr::null_mut());
+            if rc_map != 0 {
+                let _ = (self.api.cuvid_unmap_video_frame64)(self.cb_state.decoder, dev_ptr);
+                self.interop_failed = true;
+                return Err(format!("cuGraphicsMapResources failed: rc={rc_map}"));
+            }
+
+            let mut arr_y: *mut c_void = ptr::null_mut();
+            let mut arr_uv: *mut c_void = ptr::null_mut();
+            let rc_s = sub_fn(&mut arr_y, pair.res_y, 0, 0) | sub_fn(&mut arr_uv, pair.res_uv, 0, 0);
+            let rc_cpy = if rc_s == 0 {
+                let cpy_y = CudaMemcpy2D {
+                    src_memory_type: CU_MEMORYTYPE_DEVICE,
+                    src_device: dev_ptr,
+                    src_pitch: pitch as usize,
+                    dst_memory_type: CU_MEMORYTYPE_ARRAY,
+                    dst_array: arr_y,
+                    width_in_bytes: w as usize,
+                    height: h as usize,
+                    ..Default::default()
+                };
+                let cpy_uv = CudaMemcpy2D {
+                    src_y: h as usize,
+                    src_memory_type: CU_MEMORYTYPE_DEVICE,
+                    src_device: dev_ptr,
+                    src_pitch: pitch as usize,
+                    dst_memory_type: CU_MEMORYTYPE_ARRAY,
+                    dst_array: arr_uv,
+                    width_in_bytes: w as usize,
+                    height: (h / 2) as usize,
+                    ..Default::default()
+                };
+                let ry = (self.api.cu_memcpy_2d)(&cpy_y);
+                if ry == 0 { (self.api.cu_memcpy_2d)(&cpy_uv) } else { ry }
+            } else {
+                rc_s
+            };
+
+            let _ = unmap_fn(2, resources.as_mut_ptr(), ptr::null_mut());
+            let _ = (self.api.cuvid_unmap_video_frame64)(self.cb_state.decoder, dev_ptr);
+            if rc_cpy != 0 {
+                self.interop_failed = true;
+                return Err(format!("CUDA->D3D11 VRAM copy failed: rc={rc_cpy}"));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn copy_picture_to_host(
+        &mut self,
+        pic_idx: i32,
+        progressive: i32,
+        w: usize,
+        h: usize,
+    ) -> Result<&[u8], String> {
+        unsafe {
+            let _g = CtxGuard::push(self.api, self.ctx)?;
+            let nv12_bytes = w * h * 3 / 2;
+            self.host_buf.ensure(self.api, nv12_bytes);
+            let mut vpp = CuvidProcParams {
+                progressive_frame: progressive,
+                ..Default::default()
+            };
+            let mut dev_ptr: u64 = 0;
+            let mut pitch: c_uint = 0;
+            let rc = (self.api.cuvid_map_video_frame64)(
+                self.cb_state.decoder,
+                pic_idx,
+                &mut dev_ptr,
+                &mut pitch,
+                &mut vpp,
+            );
+            if rc != 0 {
+                return Err(format!("cuvidMapVideoFrame64 failed: rc={rc}"));
+            }
+            let dst_base = self.host_buf.as_mut_ptr();
+            let copy_y = CudaMemcpy2D {
+                src_memory_type: CU_MEMORYTYPE_DEVICE,
+                src_device: dev_ptr,
+                src_pitch: pitch as usize,
+                dst_memory_type: CU_MEMORYTYPE_HOST,
+                dst_host: dst_base as *mut c_void,
+                dst_pitch: w,
+                width_in_bytes: w,
+                height: h,
+                ..Default::default()
+            };
+            let ry = (self.api.cu_memcpy_2d)(&copy_y);
+            let copy_uv = CudaMemcpy2D {
+                src_y: h,
+                src_memory_type: CU_MEMORYTYPE_DEVICE,
+                src_device: dev_ptr,
+                src_pitch: pitch as usize,
+                dst_memory_type: CU_MEMORYTYPE_HOST,
+                dst_host: dst_base.add(w * h) as *mut c_void,
+                dst_pitch: w,
+                width_in_bytes: w,
+                height: h / 2,
+                ..Default::default()
+            };
+            let ruv = if ry == 0 { (self.api.cu_memcpy_2d)(&copy_uv) } else { ry };
+            let _ = (self.api.cuvid_unmap_video_frame64)(self.cb_state.decoder, dev_ptr);
+            if ruv != 0 {
+                return Err(format!("cuMemcpy2D_v2 failed: rc={ruv}"));
+            }
+            Ok(self.host_buf.as_slice(nv12_bytes))
         }
     }
 
@@ -802,6 +1085,12 @@ impl Drop for NvdecDecoder {
     fn drop(&mut self) {
         unsafe {
             if let Ok(_g) = CtxGuard::push(self.api, self.ctx) {
+                if let Some(pair) = self.reg_pair.take() {
+                    if let Some(unreg) = self.api.cu_gfx_unreg {
+                        let _ = unreg(pair.res_y);
+                        let _ = unreg(pair.res_uv);
+                    }
+                }
                 self.host_buf.free_pinned(self.api);
                 if !self.parser.is_null() {
                     let _ = (self.api.cuvid_destroy_parser)(self.parser);
