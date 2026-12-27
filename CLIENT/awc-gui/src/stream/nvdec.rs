@@ -61,7 +61,7 @@ const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 4;
 const CU_MEMORYTYPE_HOST: c_int = 1;
 const CU_MEMORYTYPE_DEVICE: c_int = 2;
 const CU_MEMORYTYPE_ARRAY: c_int = 3;
-const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: c_uint = 2;
+const CU_GRAPHICS_REGISTER_FLAGS_NONE: c_uint = 0;
 const CUVID_PKT_TIMESTAMP: u32 = 0x02;
 const CUVID_PKT_ENDOFPICTURE: u32 = 0x08;
 
@@ -805,12 +805,12 @@ impl NvdecDecoder {
                 }
                 let mut res_y: *mut c_void = ptr::null_mut();
                 let mut res_uv: *mut c_void = ptr::null_mut();
-                let r1 = reg_fn(&mut res_y, tex_y_raw, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD);
+                let r1 = reg_fn(&mut res_y, tex_y_raw, CU_GRAPHICS_REGISTER_FLAGS_NONE);
                 if r1 != 0 || res_y.is_null() {
                     self.interop_failed = true;
                     return Err(format!("cuGraphicsD3D11RegisterResource(Y) rc={r1}"));
                 }
-                let r2 = reg_fn(&mut res_uv, tex_uv_raw, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD);
+                let r2 = reg_fn(&mut res_uv, tex_uv_raw, CU_GRAPHICS_REGISTER_FLAGS_NONE);
                 if r2 != 0 || res_uv.is_null() {
                     let _ = unreg_fn(res_y);
                     self.interop_failed = true;

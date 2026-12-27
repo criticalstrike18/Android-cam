@@ -81,6 +81,7 @@ type FnCvAlloc =
 type FnCvDealloc = unsafe extern "C" fn(*mut NvCVImage) -> c_int;
 type FnCvTransfer =
     unsafe extern "C" fn(*const NvCVImage, *mut NvCVImage, f32, *mut c_void, *mut NvCVImage) -> c_int;
+type FnCvErrStr = unsafe extern "C" fn(c_int) -> *const c_char;
 
 type FnVfxCreate = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
 type FnVfxDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -119,13 +120,16 @@ pub struct NvVfxMatte {
     fx: *mut c_void,
     stream: *mut c_void,
     state: *mut c_void,
-    src_cpu: NvCVImage,
-    src_gpu: NvCVImage,
-    dst_gpu: NvCVImage,
-    dst_cpu: NvCVImage,
+    _state_arr: Option<Box<[*mut c_void; 1]>>,
+    // Heap-pinned so raw pointers registered with NvVFX_SetImage never dangle on move.
+    src_cpu: Box<NvCVImage>,
+    src_gpu: Box<NvCVImage>,
+    dst_gpu: Box<NvCVImage>,
+    dst_cpu: Box<NvCVImage>,
     cv_alloc: FnCvAlloc,
     cv_dealloc: FnCvDealloc,
     cv_transfer: FnCvTransfer,
+    cv_err_str: Option<FnCvErrStr>,
     vfx_destroy: FnVfxDestroy,
     vfx_run: FnVfxRun,
     vfx_stream_destroy: FnVfxStreamDestroy,
@@ -173,6 +177,7 @@ impl NvVfxMatte {
             let cv_alloc: FnCvAlloc = sym!(cv_mod, s!("NvCVImage_Alloc"), FnCvAlloc);
             let cv_dealloc: FnCvDealloc = sym!(cv_mod, s!("NvCVImage_Dealloc"), FnCvDealloc);
             let cv_transfer: FnCvTransfer = sym!(cv_mod, s!("NvCVImage_Transfer"), FnCvTransfer);
+            let cv_err_str: Option<FnCvErrStr> = opt!(cv_mod, s!("NvCV_GetErrorStringFromCode"), FnCvErrStr);
             let vfx_create: FnVfxCreate = sym!(vfx_mod, s!("NvVFX_CreateEffect"), FnVfxCreate);
             let vfx_destroy: FnVfxDestroy = sym!(vfx_mod, s!("NvVFX_DestroyEffect"), FnVfxDestroy);
             let vfx_set_str: FnVfxSetStr = sym!(vfx_mod, s!("NvVFX_SetString"), FnVfxSetStr);
@@ -204,42 +209,45 @@ impl NvVfxMatte {
             // Mode 0 = quality AIGS model (measured 6.96ms vs 6.60ms m1 on RTX 3050).
             let _ = vfx_set_u32(fx, s!("Mode").as_ptr() as *const c_char, 0);
 
-            let mut src_cpu = NvCVImage::default();
-            let mut src_gpu = NvCVImage::default();
-            let mut dst_gpu = NvCVImage::default();
-            let mut dst_cpu = NvCVImage::default();
-            let rc_a = cv_alloc(&mut src_cpu, width, height, NVCV_FORMAT_BGR, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_CPU, 1)
-                | cv_alloc(&mut src_gpu, width, height, NVCV_FORMAT_BGR, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_GPU, 1)
-                | cv_alloc(&mut dst_gpu, width, height, NVCV_FORMAT_A, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_GPU, 1)
-                | cv_alloc(&mut dst_cpu, width, height, NVCV_FORMAT_A, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_CPU, 1);
+            let mut src_cpu = Box::new(NvCVImage::default());
+            let mut src_gpu = Box::new(NvCVImage::default());
+            let mut dst_gpu = Box::new(NvCVImage::default());
+            let mut dst_cpu = Box::new(NvCVImage::default());
+            let rc_a = cv_alloc(&mut *src_cpu, width, height, NVCV_FORMAT_BGR, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_CPU, 1)
+                | cv_alloc(&mut *src_gpu, width, height, NVCV_FORMAT_BGR, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_GPU, 1)
+                | cv_alloc(&mut *dst_gpu, width, height, NVCV_FORMAT_A, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_GPU, 1)
+                | cv_alloc(&mut *dst_cpu, width, height, NVCV_FORMAT_A, NVCV_TYPE_U8, NVCV_CHUNKY, NVCV_CPU, 1);
             if rc_a != 0 {
-                let _ = cv_dealloc(&mut src_cpu);
-                let _ = cv_dealloc(&mut src_gpu);
-                let _ = cv_dealloc(&mut dst_gpu);
-                let _ = cv_dealloc(&mut dst_cpu);
+                let _ = cv_dealloc(&mut *src_cpu);
+                let _ = cv_dealloc(&mut *src_gpu);
+                let _ = cv_dealloc(&mut *dst_gpu);
+                let _ = cv_dealloc(&mut *dst_cpu);
                 let _ = vfx_stream_destroy(stream);
                 let _ = vfx_destroy(fx);
                 return Err("NvCVImage_Alloc failed".into());
             }
 
-            let _ = vfx_set_img(fx, s!("SrcImage0").as_ptr() as *const c_char, &mut src_gpu);
-            let _ = vfx_set_img(fx, s!("DstImage0").as_ptr() as *const c_char, &mut dst_gpu);
+            let _ = vfx_set_img(fx, s!("SrcImage0").as_ptr() as *const c_char, &mut *src_gpu);
+            let _ = vfx_set_img(fx, s!("DstImage0").as_ptr() as *const c_char, &mut *dst_gpu);
             let rc_load = vfx_load(fx);
             if rc_load != 0 {
-                let _ = cv_dealloc(&mut src_cpu);
-                let _ = cv_dealloc(&mut src_gpu);
-                let _ = cv_dealloc(&mut dst_gpu);
-                let _ = cv_dealloc(&mut dst_cpu);
-                let _ = vfx_stream_destroy(stream);
                 let _ = vfx_destroy(fx);
+                let _ = cv_dealloc(&mut *src_cpu);
+                let _ = cv_dealloc(&mut *src_gpu);
+                let _ = cv_dealloc(&mut *dst_gpu);
+                let _ = cv_dealloc(&mut *dst_cpu);
+                let _ = vfx_stream_destroy(stream);
                 return Err(format!("NvVFX_Load(GreenScreen m0) failed: rc={rc_load}"));
             }
 
             let mut state: *mut c_void = ptr::null_mut();
+            let mut state_arr: Option<Box<[*mut c_void; 1]>> = None;
             if let (Some(alloc_s), Some(set_s)) = (vfx_alloc_state, vfx_set_state) {
                 if alloc_s(fx, &mut state) == 0 && !state.is_null() {
-                    let mut arr = [state];
-                    let _ = set_s(fx, s!("State").as_ptr() as *const c_char, arr.as_mut_ptr());
+                    let mut arr = Box::new([state]);
+                    if set_s(fx, s!("State").as_ptr() as *const c_char, arr.as_mut_ptr()) == 0 {
+                        state_arr = Some(arr);
+                    }
                 }
             }
 
@@ -250,6 +258,7 @@ impl NvVfxMatte {
                 fx,
                 stream,
                 state,
+                _state_arr: state_arr,
                 src_cpu,
                 src_gpu,
                 dst_gpu,
@@ -257,12 +266,25 @@ impl NvVfxMatte {
                 cv_alloc,
                 cv_dealloc,
                 cv_transfer,
+                cv_err_str,
                 vfx_destroy,
                 vfx_run,
                 vfx_stream_destroy,
                 vfx_dealloc_state,
             })
         }
+    }
+
+    fn err_text(&self, rc: c_int) -> String {
+        unsafe {
+            if let Some(f) = self.cv_err_str {
+                let p = f(rc);
+                if !p.is_null() {
+                    return std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        format!("code {rc}")
     }
 
     pub fn dims(&self) -> (u32, u32) {
@@ -286,17 +308,17 @@ impl NvVfxMatte {
                     row_bytes,
                 );
             }
-            let rc1 = (self.cv_transfer)(&self.src_cpu, &mut self.src_gpu, 1.0, self.stream, ptr::null_mut());
+            let rc1 = (self.cv_transfer)(&*self.src_cpu, &mut *self.src_gpu, 1.0, self.stream, ptr::null_mut());
             if rc1 != 0 {
-                return Err(format!("NvCVImage_Transfer H2D failed: rc={rc1}"));
+                return Err(format!("NvCVImage_Transfer H2D failed: rc={rc1} ({})", self.err_text(rc1)));
             }
             let rc2 = (self.vfx_run)(self.fx, 0);
             if rc2 != 0 {
-                return Err(format!("NvVFX_Run failed: rc={rc2}"));
+                return Err(format!("NvVFX_Run failed: rc={rc2} ({})", self.err_text(rc2)));
             }
-            let rc3 = (self.cv_transfer)(&self.dst_gpu, &mut self.dst_cpu, 1.0, self.stream, ptr::null_mut());
+            let rc3 = (self.cv_transfer)(&*self.dst_gpu, &mut *self.dst_cpu, 1.0, self.stream, ptr::null_mut());
             if rc3 != 0 {
-                return Err(format!("NvCVImage_Transfer D2H failed: rc={rc3}"));
+                return Err(format!("NvCVImage_Transfer D2H failed: rc={rc3} ({})", self.err_text(rc3)));
             }
 
             let out_len = (self.width * self.height) as usize;
@@ -327,13 +349,13 @@ impl Drop for NvVfxMatte {
                     let _ = d(self.fx, self.state);
                 }
             }
-            let _ = (self.cv_dealloc)(&mut self.src_cpu);
-            let _ = (self.cv_dealloc)(&mut self.src_gpu);
-            let _ = (self.cv_dealloc)(&mut self.dst_gpu);
-            let _ = (self.cv_dealloc)(&mut self.dst_cpu);
             if !self.fx.is_null() {
                 let _ = (self.vfx_destroy)(self.fx);
             }
+            let _ = (self.cv_dealloc)(&mut *self.src_cpu);
+            let _ = (self.cv_dealloc)(&mut *self.src_gpu);
+            let _ = (self.cv_dealloc)(&mut *self.dst_gpu);
+            let _ = (self.cv_dealloc)(&mut *self.dst_cpu);
             if !self.stream.is_null() {
                 let _ = (self.vfx_stream_destroy)(self.stream);
             }
