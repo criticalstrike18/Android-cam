@@ -255,7 +255,7 @@ impl MfVirtualCamera {
                 .map_err(|e| format!("spawn ctrl pipe reader: {e}"))?
         };
 
-        let vcam = unsafe {
+        let init_res: Result<windows::Win32::Media::MediaFoundation::IMFVirtualCamera, String> = (|| unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
             let cam = MFCreateVirtualCamera(
@@ -269,7 +269,19 @@ impl MfVirtualCamera {
             .map_err(|e| format!("MFCreateVirtualCamera failed: {e:?}"))?;
             cam.Start(None)
                 .map_err(|e| format!("IMFVirtualCamera::Start failed: {e:?}"))?;
-            cam
+            Ok(cam)
+        })();
+        let vcam = match init_res {
+            Ok(cam) => cam,
+            Err(e) => {
+                running.store(false, Ordering::SeqCst);
+                slot.wake_all();
+                consumer.wake_all();
+                wake_named_pipes();
+                let _ = writer.join();
+                let _ = ctrl_reader.join();
+                return Err(e);
+            }
         };
 
         println!(
@@ -333,48 +345,52 @@ impl MfVirtualCamera {
 }
 
 #[cfg(windows)]
+fn wake_named_pipes() {
+    // Wake ConnectNamedPipe on both frame & control pipes so worker threads exit promptly.
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        if let Ok(h) = CreateFileW(
+            w!(r"\\.\pipe\AWC_MF_VCam_v1"),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            let _ = CloseHandle(h);
+        }
+        if let Ok(h) = CreateFileW(
+            w!(r"\\.\pipe\AWC_MF_VCam_Ctrl_v1"),
+            GENERIC_WRITE.0,
+            FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for MfVirtualCamera {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.slot.wake_all();
         self.consumer.wake_all();
-        // Open/close dummy pipe client? Not needed if writer exits on non-blocking or pipe close.
         if let Some(cam) = self.vcam.take() {
             unsafe {
                 let _ = cam.Stop();
                 let _ = cam.Shutdown();
             }
         }
-        // Wake ConnectNamedPipe on both frame & control pipes so worker threads exit promptly.
-        unsafe {
-            use windows::core::w;
-            use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
-            use windows::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-            };
-            if let Ok(h) = CreateFileW(
-                w!(r"\\.\pipe\AWC_MF_VCam_v1"),
-                GENERIC_READ.0,
-                FILE_SHARE_READ,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            ) {
-                let _ = CloseHandle(h);
-            }
-            if let Ok(h) = CreateFileW(
-                w!(r"\\.\pipe\AWC_MF_VCam_Ctrl_v1"),
-                GENERIC_WRITE.0,
-                FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            ) {
-                let _ = CloseHandle(h);
-            }
-        }
+        wake_named_pipes();
         if let Some(h) = self.writer.take() {
             let _ = h.join();
         }
