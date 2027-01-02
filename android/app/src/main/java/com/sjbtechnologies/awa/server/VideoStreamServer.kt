@@ -95,7 +95,7 @@ object VideoStreamServer {
     // error message String if rejected.
     var onSettingsUpdated: (suspend (SettingsUpdateRequest) -> String?)? = null
 
-    private var server: EmbeddedServer<*, *>? = null
+    @Volatile private var server: EmbeddedServer<*, *>? = null
 
     var onUserConnected: (() -> Unit)? = null
     var onUserDisconnected: (() -> Unit)? = null
@@ -134,9 +134,10 @@ object VideoStreamServer {
     }
 
     fun start(port: Int = 8080) {
-        if (server != null) return
+        synchronized(this) {
+            if (server != null) return
 
-        server = embeddedServer(CIO, port = port) {
+            server = embeddedServer(CIO, port = port) {
             install(ContentNegotiation) {
                 json(
                     Json {
@@ -155,7 +156,7 @@ object VideoStreamServer {
             install(WebSockets) {
                 pingPeriod = 15.seconds
                 timeout = 15.seconds
-                maxFrameSize = Long.MAX_VALUE
+                maxFrameSize = 64 * 1024L
                 masking = false
             }
             routing {
@@ -273,11 +274,16 @@ object VideoStreamServer {
                 }
             }
         }.start(wait = false)
+        }
     }
 
     fun stop() {
-        activeWsSessions.clear()
-        server?.stop(1000, 2000)
-        server = null
+        val srv: EmbeddedServer<*, *>?
+        synchronized(this) {
+            srv = server
+            server = null
+            activeWsSessions.clear()
+        }
+        srv?.stop(1000, 2000)
     }
 }
