@@ -54,6 +54,7 @@ class RawStreamServer(
         const val FLAG_ROTATION_CHANGED: Byte = 0x04
 
         private const val MAX_QUEUED_FRAMES = 3
+        private const val MAX_CLIENTS = 8
         private const val SEND_BUFFER_BYTES = 1024 * 1024
         private val MAGIC = byteArrayOf('A'.code.toByte(), 'W'.code.toByte(), 'A'.code.toByte(), 'V'.code.toByte())
     }
@@ -190,6 +191,14 @@ class RawStreamServer(
     }
 
     private fun setupClient(socket: Socket) {
+        if (clientCount.get() >= MAX_CLIENTS) {
+            Log.w("AWA-RAW", "Rejecting client (${socket.remoteSocketAddress}): max $MAX_CLIENTS reached")
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+            return
+        }
         try {
             socket.tcpNoDelay = true
             socket.sendBufferSize = SEND_BUFFER_BYTES
