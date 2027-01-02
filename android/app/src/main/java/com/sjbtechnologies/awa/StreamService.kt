@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Keeps the process, HTTP/WS control server, raw framed TCP server, and direct
@@ -153,16 +154,14 @@ class StreamService : Service() {
 }
 
 object StreamServiceStop {
-    @Volatile var stopRequested: Boolean = false
-        private set
+    private val stopFlag = AtomicBoolean(false)
+
+    val stopRequested: Boolean
+        get() = stopFlag.get()
 
     fun requestStop() {
-        stopRequested = true
+        stopFlag.set(true)
     }
 
-    fun consumeStop(): Boolean {
-        val v = stopRequested
-        stopRequested = false
-        return v
-    }
+    fun consumeStop(): Boolean = stopFlag.getAndSet(false)
 }
