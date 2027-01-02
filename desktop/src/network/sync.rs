@@ -235,8 +235,10 @@ pub fn sync_worker(state: Arc<Mutex<SharedAppState>>, running: Arc<AtomicBool>) 
                     ws = None;
                     if let Ok(mut s) = state.lock() {
                         s.connected = false;
-                        // Put command back so fallback can retry it
-                        s.pending_command = cmd;
+                        // Put command back only if no newer command was queued meanwhile
+                        if s.pending_command.is_none() {
+                            s.pending_command = cmd;
+                        }
                     }
                     continue;
                 }
