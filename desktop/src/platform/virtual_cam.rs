@@ -91,9 +91,9 @@ fn ensure_bundled_driver_installed() {
         println!("[VirtualCam] Requesting elevation to register virtual camera driver...");
         #[cfg(target_os = "windows")]
         {
+            let escaped = install_script.to_string_lossy().replace('\'', "''");
             let ps_cmd = format!(
-                "Start-Process powershell -ArgumentList '-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File \\\"{}\\\"' -Verb RunAs -Wait",
-                install_script.display()
+                "$p = '{escaped}'; Start-Process powershell -ArgumentList @('-ExecutionPolicy', 'Bypass', '-NoProfile', '-WindowStyle', 'Hidden', '-File', ('\"' + $p + '\"')) -Verb RunAs -Wait"
             );
             let _ = Command::new("powershell")
                 .args(["-WindowStyle", "Hidden", "-Command", &ps_cmd])
