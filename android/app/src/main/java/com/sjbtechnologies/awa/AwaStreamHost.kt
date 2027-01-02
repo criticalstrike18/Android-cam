@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -91,7 +92,7 @@ object AwaStreamHost {
                 port = RawStreamServer.DEFAULT_PORT,
                 onClientConnected = {
                     val count = rawServer?.clientCount?.get() ?: 0
-                    _state.value = _state.value.copy(clientCount = count)
+                    _state.update { it.copy(clientCount = count) }
                     cancelIdlePause()
                     if ((autoPaused || !_state.value.isStreaming) && _state.value.streamRequested) {
                         Log.i("AWA", "Client connected — waking camera from idle auto-pause")
@@ -100,7 +101,7 @@ object AwaStreamHost {
                 },
                 onClientDisconnected = {
                     val count = rawServer?.clientCount?.get() ?: 0
-                    _state.value = _state.value.copy(clientCount = count)
+                    _state.update { it.copy(clientCount = count) }
                     maybeScheduleIdlePause()
                 },
                 onKeyframeNeeded = {
@@ -122,23 +123,25 @@ object AwaStreamHost {
                         recoveryJob = null
                         autoPaused = false
                     }
-                    _state.value = _state.value.copy(
-                        isStreaming = running,
-                        width = w,
-                        height = h,
-                        encoderName = encName,
-                        encoderProfile = encProfile
-                    )
+                    _state.update {
+                        it.copy(
+                            isStreaming = running,
+                            width = w,
+                            height = h,
+                            encoderName = encName,
+                            encoderProfile = encProfile
+                        )
+                    }
                     if (running) {
                         maybeScheduleIdlePause()
                     }
                     scope.launch { VideoStreamServer.broadcastSettingsUpdate() }
                 },
                 onTelemetry = { fps, bps ->
-                    _state.value = _state.value.copy(actualFps = fps, actualBitrateBps = bps)
+                    _state.update { it.copy(actualFps = fps, actualBitrateBps = bps) }
                 },
                 onPreviewActive = { active ->
-                    _state.value = _state.value.copy(isPreviewActive = active)
+                    _state.update { it.copy(isPreviewActive = active) }
                     if (active) {
                         cancelIdlePause()
                     } else {
@@ -232,7 +235,7 @@ object AwaStreamHost {
     private fun pushEffectiveRotation() {
         val s = _state.value
         val deg = computeEffectiveRotationDeg(s.rotationMode, s.isFront)
-        _state.value = s.copy(effectiveRotationDeg = deg)
+        _state.update { it.copy(effectiveRotationDeg = deg) }
         engine?.updateRotation(rotationDegToCode(deg))
     }
 
@@ -364,7 +367,7 @@ object AwaStreamHost {
         autoPaused = false
         val s = _state.value
         val rotDeg = computeEffectiveRotationDeg(s.rotationMode, s.isFront)
-        _state.value = s.copy(streamRequested = true, effectiveRotationDeg = rotDeg)
+        _state.update { it.copy(streamRequested = true, effectiveRotationDeg = rotDeg) }
         StreamService.start(app)
         eng.start(
             AwaCameraEngine.EngineConfig(
@@ -390,7 +393,7 @@ object AwaStreamHost {
         recoveryJob = null
         recoveryAttempts = 0
         autoPaused = false
-        _state.value = _state.value.copy(streamRequested = false, isStreaming = false, isPreviewActive = false)
+        _state.update { it.copy(streamRequested = false, isStreaming = false, isPreviewActive = false) }
         engine?.stop()
         appContext?.let { StreamService.stop(it) }
         scope.launch { VideoStreamServer.broadcastSettingsUpdate() }
@@ -419,7 +422,7 @@ object AwaStreamHost {
 
     fun tapToFocus(normX: Float, normY: Float) {
         engine?.tapToFocus(normX, normY)
-        _state.value = _state.value.copy(autofocus = true)
+        _state.update { it.copy(autofocus = true) }
     }
 
     fun applyUpdate(req: VideoStreamServer.SettingsUpdateRequest) {
