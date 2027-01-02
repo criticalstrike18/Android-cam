@@ -48,6 +48,9 @@ pub const MAX_FU_BUFFER: usize = 4 * 1024 * 1024;
 /// a handful of NALUs, so exceeding this means the stream is desynchronised.
 pub const MAX_PENDING_NALUS: usize = 64;
 
+/// Upper bound on RTSP response body size (SDP payloads are typically <4 KB).
+const MAX_RTSP_BODY_BYTES: usize = 1024 * 1024;
+
 /// Depacketizer health counters, surfaced so stream problems become visible
 /// instead of silently degrading into a black preview.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +255,9 @@ impl RtspSession {
         }
 
         // Read body if content-length > 0
+        if content_length > MAX_RTSP_BODY_BYTES {
+            return Err(format!("RTSP body too large: {content_length} bytes"));
+        }
         if content_length > 0 {
             let mut body_buf = vec![0u8; content_length];
             self.reader
