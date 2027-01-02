@@ -2,6 +2,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+const MAX_WS_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 pub struct WebSocketClient {
     stream: TcpStream,
     reader: BufReader<TcpStream>,
@@ -136,7 +138,11 @@ impl WebSocketClient {
             self.reader
                 .read_exact(&mut ext)
                 .map_err(|e| format!("WS read len64 error: {}", e))?;
-            payload_len = u64::from_be_bytes(ext) as usize;
+            let raw_len = u64::from_be_bytes(ext);
+            if raw_len > MAX_WS_PAYLOAD_BYTES as u64 {
+                return Err(format!("WS frame too large: {} bytes", raw_len));
+            }
+            payload_len = raw_len as usize;
         }
 
         let mask = if is_masked {
@@ -148,6 +154,10 @@ impl WebSocketClient {
         } else {
             None
         };
+
+        if payload_len > MAX_WS_PAYLOAD_BYTES {
+            return Err(format!("WS frame too large: {} bytes", payload_len));
+        }
 
         let mut data = vec![0u8; payload_len];
         self.reader
