@@ -278,6 +278,42 @@ class AwaCameraEngine(
         }
     }
 
+    private fun releaseEncoderResources(gen: Int) {
+        val dt: Thread?
+        val enc: MediaCodec?
+        val surf: Surface?
+        synchronized(stateLock) {
+            if (sessionGeneration.get() != gen) return
+            draining = false
+            dt = drainThread
+            drainThread = null
+            enc = encoder
+            encoder = null
+            surf = encoderSurface
+            encoderSurface = null
+            encoderName = ""
+            profileLabel = ""
+            activeBitrateBps = 0
+        }
+        try {
+            dt?.interrupt()
+            dt?.join(500)
+        } catch (_: Exception) {
+        }
+        try {
+            enc?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            enc?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            surf?.release()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun stopLocked() {
         running = false
         draining = false
@@ -673,6 +709,7 @@ class AwaCameraEngine(
                         rawServer.disconnectAllClients()
                         rawServer.clearConfig()
                         running = false
+                        releaseEncoderResources(gen)
                         onStateChanged(false, chosenSize.width, chosenSize.height, "", "")
                         onFatalError("Camera ${device.id} disconnected")
                     }
@@ -688,6 +725,7 @@ class AwaCameraEngine(
                         rawServer.disconnectAllClients()
                         rawServer.clearConfig()
                         running = false
+                        releaseEncoderResources(gen)
                         onStateChanged(false, chosenSize.width, chosenSize.height, "", "")
                         onFatalError("Camera ${device.id} error=$error")
                     }
@@ -696,6 +734,7 @@ class AwaCameraEngine(
         } catch (e: Exception) {
             Log.e("AWA-CAM", "openCamera failed: ${e.message}", e)
             running = false
+            releaseEncoderResources(gen)
             onStateChanged(false, chosenSize.width, chosenSize.height, "", "")
         }
     }
